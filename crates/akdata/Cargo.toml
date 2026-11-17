@@ -1,0 +1,12 @@
+[package]
+name = "akdata"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Downloads Arknights game data, exports the app bundle and prints operator DPS."
+
+[dependencies]
+dps-core = { path = "../dps-core" }
+dps-data = { path = "../dps-data" }
+serde_json = "1"
+ureq = "2"

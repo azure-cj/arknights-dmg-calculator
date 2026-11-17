@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/dps-core", "crates/dps-data"]
+members = ["crates/dps-core", "crates/dps-data", "crates/akdata"]
 
 [workspace.package]
 edition = "2021"
