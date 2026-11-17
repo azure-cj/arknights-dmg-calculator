@@ -7,12 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use dps_core::Enemy;
+use dps_data::images::{self, TITLES_PER_QUERY};
 use dps_data::{
-    convert, load_bundle, table_url, BuildChoice, GameData, ModuleChoice, OperatorData, SkillKind, SkillLevel,
-    SpRecovery, Tables, SERVERS, TABLES,
+    convert, load_bundle, table_url, BuildChoice, GameData, ImageIndex, ImageKind, ModuleChoice, OperatorData,
+    SkillKind, SkillLevel, SpRecovery, Tables, SERVERS, TABLES,
 };
 
 const BUNDLE: &str = "operators.json";
+const IMAGES_DIR: &str = "images";
+const IMAGE_INDEX: &str = "index.json";
+const USER_AGENT: &str = concat!("akdata/", env!("CARGO_PKG_VERSION"), " (Arknights live DPS overlay)");
 
 const USAGE: &str = "\
 akdata - Arknights game data for the live DPS overlay
@@ -20,10 +24,13 @@ akdata - Arknights game data for the live DPS overlay
 USAGE:
   akdata fetch  [--server en] [--dir data]
   akdata export [--server en] [--dir data]
+  akdata images [--dir data]
   akdata show <operator> [options]
 
   fetch   download the game tables into <dir>/<server>/
   export  convert them into <dir>/<server>/operators.json, the bundle the apps load
+  images  download operator avatars from arknights.wiki.gg into <dir>/images/
+          (needs the English data; files already there are kept)
   show    print an operator's stats and DPS (reads the bundle, or the tables if
           there's no bundle yet)
 
@@ -98,7 +105,8 @@ fn run(raw: Vec<String>) -> Result<(), String> {
     if !SERVERS.contains(&server.as_str()) {
         return Err(format!("unknown server `{server}` (use one of {})", SERVERS.join(", ")));
     }
-    let dir = PathBuf::from(args.take("dir").unwrap_or_else(|| "data".into())).join(&server);
+    let base = PathBuf::from(args.take("dir").unwrap_or_else(|| "data".into()));
+    let dir = base.join(&server);
     match command.as_str() {
         "fetch" => {
             args.finish()?;
@@ -107,6 +115,13 @@ fn run(raw: Vec<String>) -> Result<(), String> {
         "export" => {
             args.finish()?;
             export(&server, &dir)
+        }
+        "images" => {
+            args.finish()?;
+            if server != "en" {
+                return Err("images are looked up by English name, so they use the en data; drop --server".into());
+            }
+            fetch_images(&base)
         }
         "show" => show(&server, &dir, args),
         other => Err(format!("unknown command `{other}`; run `akdata --help`")),
@@ -165,6 +180,105 @@ fn export(server: &str, dir: &Path) -> Result<(), String> {
     let kinds: Vec<String> = kinds.iter().map(|(k, n)| format!("{} {n}", kind_name(*k))).collect();
     println!("  skill kinds: {}", kinds.join(", "));
     Ok(())
+}
+
+/// Downloads each operator's wiki avatars into `<base>/images/` and writes
+/// `index.json` listing them. Avatars already on disk aren't downloaded again.
+fn fetch_images(base: &Path) -> Result<(), String> {
+    let data = load_data("en", &base.join("en"))?;
+    let out = base.join(IMAGES_DIR);
+    fs::create_dir_all(&out).map_err(|e| format!("can't create {}: {e}", out.display()))?;
+
+    // Every avatar to look for. Elite 2 art only exists for operators that can promote twice.
+    let wanted: Vec<(&OperatorData, ImageKind, String)> = data
+        .operators
+        .iter()
+        .flat_map(|op| {
+            ImageKind::ALL
+                .into_iter()
+                .filter(|k| *k == ImageKind::Icon || op.phases.len() > 2)
+                .map(move |k| (op, k, k.wiki_title(&op.name)))
+        })
+        .collect();
+
+    println!("Asking arknights.wiki.gg for {} avatars of {} operators...", wanted.len(), data.operators.len());
+    let mut urls: HashMap<String, Option<String>> = HashMap::new();
+    for chunk in wanted.chunks(TITLES_PER_QUERY) {
+        let titles: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
+        let url = images::imageinfo_url(&titles);
+        let body = ureq::get(&url)
+            .set("User-Agent", USER_AGENT)
+            .call()
+            .map_err(|e| format!("asking the wiki: {e}"))?
+            .into_string()
+            .map_err(|e| format!("reading the wiki's answer: {e}"))?;
+        urls.extend(images::parse_imageinfo(&body).map_err(|e| format!("reading the wiki's answer: {e}"))?);
+    }
+
+    let mut index = ImageIndex { source: "https://arknights.wiki.gg".into(), ..Default::default() };
+    let (mut kept, mut downloaded, mut bytes) = (0usize, 0usize, 0u64);
+    let mut missing: Vec<&str> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    for (op, kind, title) in &wanted {
+        let Some(url) = urls.get(title).cloned().flatten() else {
+            if *kind == ImageKind::Icon {
+                missing.push(&op.name);
+            }
+            continue;
+        };
+        let file = kind.file_name(&op.id);
+        let dest = out.join(&file);
+        if dest.exists() {
+            kept += 1;
+        } else {
+            match download(&url, &dest) {
+                Ok(n) => {
+                    downloaded += 1;
+                    bytes += n;
+                }
+                Err(e) => {
+                    failed.push(format!("{} ({title}): {e}", op.name));
+                    continue;
+                }
+            }
+        }
+        index.operators.entry(op.id.clone()).or_default().set(*kind, Some(file));
+    }
+
+    let path = out.join(IMAGE_INDEX);
+    let json = serde_json::to_vec_pretty(&index).map_err(|e| e.to_string())?;
+    fs::write(&path, json).map_err(|e| format!("can't write {}: {e}", path.display()))?;
+
+    let e2 = index.operators.values().filter(|i| i.elite2_icon.is_some()).count();
+    println!(
+        "Avatars for {} of {} operators ({e2} with Elite 2 art) in {}",
+        index.operators.values().filter(|i| i.icon.is_some()).count(),
+        data.operators.len(),
+        out.display()
+    );
+    println!("  downloaded {downloaded} files ({:.1} MB), {kept} were already there", bytes as f64 / 1e6);
+    if !missing.is_empty() {
+        println!("  no avatar on the wiki for: {}", missing.join(", "));
+    }
+    if !failed.is_empty() {
+        println!("  {} downloads failed; run again to retry:", failed.len());
+        for f in failed.iter().take(10) {
+            println!("    {f}");
+        }
+    }
+    println!("The art belongs to Hypergryph/Yostar; keep it on your device rather than in the repo.");
+    Ok(())
+}
+
+/// Downloads `url` to `dest` via a `.part` file, returning the size.
+fn download(url: &str, dest: &Path) -> Result<u64, String> {
+    let response = ureq::get(url).set("User-Agent", USER_AGENT).call().map_err(|e| e.to_string())?;
+    let part = dest.with_extension("part");
+    let mut file = File::create(&part).map_err(|e| format!("can't write {}: {e}", part.display()))?;
+    let bytes = std::io::copy(&mut response.into_reader(), &mut file).map_err(|e| e.to_string())?;
+    drop(file);
+    fs::rename(&part, dest).map_err(|e| format!("can't write {}: {e}", dest.display()))?;
+    Ok(bytes)
 }
 
 fn load_data(server: &str, dir: &Path) -> Result<GameData, String> {

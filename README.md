@@ -34,7 +34,7 @@ logic lives in the shared Rust crates, so a fix there reaches both platforms.
 |---|---|
 | `crates/dps-core` | Damage formulas, stat math, and the live battle tracker |
 | `crates/dps-data` | Reads the game tables, converts them to a compact bundle, and turns an operator plus build into a tracker setup |
-| `crates/akdata` | Command-line tool: download tables, export the bundle, print an operator's DPS |
+| `crates/akdata` | Command-line tool: download tables and avatars, export the bundle, print an operator's DPS |
 
 ## Status
 
@@ -44,6 +44,7 @@ logic lives in the shared Rust crates, so a fix there reaches both platforms.
 | Stats: level interpolation, trust (capped at 100%), potential, module | ✅ |
 | Live tracker: deploy, retreat, skill on/off, 2x speed, pause, next-attack skills, instant skills | ✅ |
 | Game data import: operators, stats, potentials, trust, skills (all levels), module stats | ✅ |
+| Operator avatars from arknights.wiki.gg (base and Elite 2 art) | ✅ |
 | Screen recognizer (deploy bar, skill bars, speed and pause buttons) | ⏳ needs screenshots from the real game |
 | PC app (Tauri overlay) | ⏳ |
 | Android app (capture service + floating overlay) | ⏳ needs Android Studio + NDK |
@@ -53,6 +54,7 @@ logic lives in the shared Rust crates, so a fix there reaches both platforms.
 ```bash
 cargo run --release -p akdata -- fetch --server en    # ~50 MB into data/en/
 cargo run --release -p akdata -- export --server en   # writes data/en/operators.json
+cargo run --release -p akdata -- images               # ~30 MB of avatars into data/images/
 cargo run --release -p akdata -- show Exusiai --def 300
 ```
 
@@ -71,6 +73,14 @@ Normal attack          330 DPS   (330 per hit, every 1.00s)
 `show` takes `--elite`, `--level`, `--potential`, `--trust`, `--skill`,
 `--skill-level` (1-10 or M1-M3), `--module 1:3`, `--targets`, `--def` and
 `--res`. Run `akdata --help` for details. Servers: `en`, `cn`, `jp`, `kr`, `tw`.
+
+`images` looks up each operator's avatar on the wiki by English name
+(`Exusiai icon.png`, `Exusiai Elite 2 icon.png`) and saves them by operator
+id: `data/images/char_103_angel.png` and `char_103_angel_e2.png`.
+`data/images/index.json` lists what was found; use
+`OperatorImages::for_elite` to pick the right one for a build. Files already
+downloaded are skipped, so re-running it only fetches new operators. Avatars
+are keyed by id, so they work for every server's data.
 
 Tests:
 
@@ -147,6 +157,11 @@ Game tables come from
 which publishes current data for every server.
 (`Kengxxiao/ArknightsGameData_YoStar`, the older EN source, was archived in
 November 2025.) Downloaded tables go in `data/`, which isn't committed.
+
+Operator avatars come from the community wiki,
+[arknights.wiki.gg](https://arknights.wiki.gg). The art belongs to
+Hypergryph / Yostar, so it's downloaded onto each player's device and never
+committed or bundled with the app.
 
 [MaaAssistantArknights](https://github.com/MaaAssistantArknights/MaaAssistantArknights)
 already recognizes deploy cards and battle state from screenshots, so its

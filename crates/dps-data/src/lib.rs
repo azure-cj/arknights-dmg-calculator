@@ -15,11 +15,13 @@
 //! trait/talent upgrades aren't applied yet.
 
 pub mod convert;
+pub mod images;
 pub mod model;
 pub mod raw;
 mod setup;
 
 pub use convert::{convert, load_bundle, LoadError, Tables, TABLES};
+pub use images::{ImageIndex, ImageKind, OperatorImages};
 pub use model::{
     GameData, ModuleData, OperatorData, SkillData, SkillEffects, SkillKind, SkillLevel, SpRecovery,
 };
