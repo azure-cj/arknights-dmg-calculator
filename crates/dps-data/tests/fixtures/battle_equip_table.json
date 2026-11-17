@@ -1,0 +1,9 @@
+{
+  "uniequip_002_testy": {
+    "phases": [
+      { "equipLevel": 3, "attributeBlackboard": [ { "key": "atk", "value": 41 }, { "key": "max_hp", "value": 190 } ] },
+      { "equipLevel": 1, "attributeBlackboard": [ { "key": "atk", "value": 27 }, { "key": "max_hp", "value": 110 } ] },
+      { "equipLevel": 2, "attributeBlackboard": [ { "key": "atk", "value": 35 }, { "key": "max_hp", "value": 160 }, { "key": "cost", "value": 1 } ] }
+    ]
+  }
+}

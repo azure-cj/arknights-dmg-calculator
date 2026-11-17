@@ -1,0 +1,34 @@
+//! Imports Arknights game data and builds [`dps_core::OperatorSetup`]s from it.
+//!
+//! Two stages:
+//!
+//! 1. **Convert** (offline, once per game update): read the raw `excel` tables
+//!    with [`Tables::load`] and turn them into a compact [`GameData`] with
+//!    [`convert()`]. The `akdata export` command writes it to a JSON bundle.
+//! 2. **Set up** (in the apps): load the bundle with [`load_bundle`], find an
+//!    operator, and call [`OperatorData::setup`] with the player's
+//!    [`BuildChoice`] to get the profiles the live tracker uses.
+//!
+//! Skills are read generically from their parameters. Anything that can change
+//! damage but isn't modeled is listed in [`SkillLevel::unhandled`], so the
+//! apps can mark those numbers as approximate. Talents, traits and module
+//! trait/talent upgrades aren't applied yet.
+
+pub mod convert;
+pub mod model;
+pub mod raw;
+mod setup;
+
+pub use convert::{convert, load_bundle, LoadError, Tables, TABLES};
+pub use model::{
+    GameData, ModuleData, OperatorData, SkillData, SkillEffects, SkillKind, SkillLevel, SpRecovery,
+};
+pub use setup::{BuildChoice, BuildError, ModuleChoice};
+
+/// Servers with published game data, and where their tables live.
+pub const SERVERS: [&str; 5] = ["en", "cn", "jp", "kr", "tw"];
+
+/// Where the raw tables for `server` can be downloaded from.
+pub fn table_url(server: &str, table: &str) -> String {
+    format!("https://raw.githubusercontent.com/ArknightsAssets/ArknightsGamedata/master/{server}/gamedata/excel/{table}")
+}

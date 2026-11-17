@@ -1,0 +1,84 @@
+{
+  "sk_test_proc": {
+    "skillId": "sk_test_proc",
+    "levels": [
+      {
+        "name": "Power Shot", "description": "The next attack deals {atk_scale:0%} ATK",
+        "skillType": "AUTO", "durationType": "NONE", "duration": 0,
+        "spData": { "spType": "INCREASE_WHEN_ATTACK", "spCost": 4, "initSp": 0 },
+        "blackboard": [ { "key": "atk_scale", "value": 1.5 } ]
+      },
+      {
+        "name": "Power Shot", "description": "The next attack deals {atk_scale:0%} ATK",
+        "skillType": "AUTO", "durationType": "NONE", "duration": 0,
+        "spData": { "spType": "INCREASE_WHEN_ATTACK", "spCost": 4, "initSp": 0 },
+        "blackboard": [ { "key": "atk_scale", "value": 2.0 } ]
+      }
+    ]
+  },
+  "sk_test_burst": {
+    "skillId": "sk_test_burst",
+    "levels": [
+      {
+        "name": "Volley", "description": "Fires {times} shots, each dealing {atk_scale:0%} ATK as <@ba.kw>Physical damage</> and ignoring {def_penetrate_fixed} DEF",
+        "skillType": "MANUAL", "durationType": "NONE", "duration": -1,
+        "spData": { "spType": "INCREASE_WITH_TIME", "spCost": 20, "initSp": 5 },
+        "blackboard": [ { "key": "atk_scale", "value": 2 }, { "key": "times", "value": 3 }, { "key": "def_penetrate_fixed", "value": 100 } ]
+      }
+    ]
+  },
+  "sk_test_timed": {
+    "skillId": "sk_test_timed",
+    "levels": [
+      {
+        "name": "Overdrive", "description": "Shoots {attack@times} times in a row",
+        "skillType": "MANUAL", "durationType": "NONE", "duration": 15,
+        "spData": { "spType": "INCREASE_WITH_TIME", "spCost": 50, "initSp": 20 },
+        "blackboard": [ { "key": "attack@atk_scale", "value": 1 }, { "key": "attack@times", "value": 5 }, { "key": "base_attack_time", "value": 0 } ]
+      },
+      {
+        "name": "Overdrive", "description": "Shoots {attack@times} times in a row; ASPD +{attack_speed}; hits up to {attack@max_target} targets",
+        "skillType": "MANUAL", "durationType": "NONE", "duration": 15,
+        "spData": { "spType": "INCREASE_WITH_TIME", "spCost": 30, "initSp": 20 },
+        "blackboard": [
+          { "key": "attack@atk_scale", "value": 1.1 }, { "key": "attack@times", "value": 5 },
+          { "key": "base_attack_time", "value": -0.11 }, { "key": "attack_speed", "value": 20 },
+          { "key": "attack@max_target", "value": 3 }
+        ]
+      }
+    ]
+  },
+  "sk_arty_ammo": {
+    "skillId": "sk_arty_ammo",
+    "levels": [
+      {
+        "name": "Spellbook", "description": "ATK +{atk:0%}, ASPD +{attack_speed}; grants {attack@trigger_time} ammo",
+        "skillType": "MANUAL", "durationType": "AMMO", "duration": 0,
+        "spData": { "spType": "INCREASE_WITH_TIME", "spCost": 25, "initSp": 10 },
+        "blackboard": [ { "key": "atk", "value": 0.5 }, { "key": "attack_speed", "value": 30 }, { "key": "attack@trigger_time", "value": 20 } ]
+      }
+    ]
+  },
+  "sk_arty_passive": {
+    "skillId": "sk_arty_passive",
+    "levels": [
+      {
+        "name": "Aura", "description": "Always on",
+        "skillType": "PASSIVE", "durationType": "NONE", "duration": -1,
+        "spData": { "spType": 8, "spCost": 0, "initSp": 0 },
+        "blackboard": {}
+      }
+    ]
+  },
+  "sk_arty_heal": {
+    "skillId": "sk_arty_heal",
+    "levels": [
+      {
+        "name": "Mend", "description": "Restores HP by {heal_scale:0%} of ATK",
+        "skillType": "MANUAL", "durationType": "NONE", "duration": 0,
+        "spData": { "spType": "INCREASE_WITH_TIME", "spCost": 15, "initSp": 0 },
+        "blackboard": [ { "key": "heal_scale", "value": 0.5 } ]
+      }
+    ]
+  }
+}

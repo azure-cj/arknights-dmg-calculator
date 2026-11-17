@@ -1,0 +1,10 @@
+{
+  "equipDict": {
+    "uniequip_001_testy": { "uniEquipName": "Testy's Badge", "typeName1": "ORIGINAL", "typeName2": null, "unlockEvolvePhase": "PHASE_0", "unlockLevel": 0 },
+    "uniequip_002_testy": { "uniEquipName": "Testy's Scope", "typeName1": "MAR", "typeName2": "X", "unlockEvolvePhase": "PHASE_2", "unlockLevel": 60 }
+  },
+  "charEquip": {
+    "char_900_testy": ["uniequip_001_testy", "uniequip_002_testy"],
+    "char_901_arty": {}
+  }
+}

@@ -1,0 +1,120 @@
+{
+  "char_900_testy": {
+    "name": "Testy",
+    "description": "Attacks aerial enemies first",
+    "rarity": "TIER_6",
+    "profession": "SNIPER",
+    "subProfessionId": "fastshot",
+    "isNotObtainable": false,
+    "phases": [
+      {
+        "maxLevel": 50,
+        "attributesKeyFrames": [
+          { "level": 1, "data": { "maxHp": 700, "atk": 200, "def": 50, "magicResistance": 0, "attackSpeed": 100, "baseAttackTime": 1 } },
+          { "level": 50, "data": { "maxHp": 1000, "atk": 300, "def": 90, "magicResistance": 0, "attackSpeed": 100, "baseAttackTime": 1 } }
+        ]
+      },
+      {
+        "maxLevel": 80,
+        "attributesKeyFrames": [
+          { "level": 1, "data": { "maxHp": 1000, "atk": 300, "def": 90, "magicResistance": 0, "attackSpeed": 100, "baseAttackTime": 1 } },
+          { "level": 80, "data": { "maxHp": 1300, "atk": 440, "def": 130, "magicResistance": 0, "attackSpeed": 100, "baseAttackTime": 1 } }
+        ]
+      },
+      {
+        "maxLevel": 90,
+        "attributesKeyFrames": [
+          { "level": 1, "data": { "maxHp": 1300, "atk": 440, "def": 130, "magicResistance": 0, "attackSpeed": 100, "baseAttackTime": 1 } },
+          { "level": 90, "data": { "maxHp": 1600, "atk": 540, "def": 160, "magicResistance": 0, "attackSpeed": 100, "baseAttackTime": 1 } }
+        ]
+      }
+    ],
+    "skills": [
+      { "skillId": "sk_test_proc", "overridePrefabKey": null, "unlockCond": { "phase": "PHASE_0", "level": 1 } },
+      { "skillId": "sk_test_burst", "overridePrefabKey": null, "unlockCond": { "phase": "PHASE_1", "level": 1 } },
+      { "skillId": "sk_test_timed", "overridePrefabKey": null, "unlockCond": { "phase": "PHASE_2", "level": 1 } }
+    ],
+    "potentialRanks": [
+      { "type": "BUFF", "description": "DP Cost -1", "buff": { "attributes": { "attributeModifiers": [ { "attributeType": "COST", "formulaItem": "ADDITION", "value": -1 } ] } } },
+      { "type": "CUSTOM", "description": "Improves First Talent", "buff": null },
+      { "type": "BUFF", "description": "ATK +27", "buff": { "attributes": { "attributeModifiers": [ { "attributeType": "ATK", "formulaItem": "ADDITION", "value": 27 } ] } } },
+      { "type": "BUFF", "description": "DP Cost -1", "buff": { "attributes": { "attributeModifiers": [ { "attributeType": "COST", "formulaItem": "ADDITION", "value": -1 } ] } } },
+      { "type": "CUSTOM", "description": "Improves Second Talent", "buff": null }
+    ],
+    "favorKeyFrames": [
+      { "level": 0, "data": { "atk": 0 } },
+      { "level": 50, "data": { "atk": 90 } }
+    ]
+  },
+  "char_901_arty": {
+    "name": "Arty",
+    "description": "Deals <@ba.kw>Arts damage</>",
+    "rarity": "TIER_5",
+    "profession": "CASTER",
+    "subProfessionId": "corecaster",
+    "isNotObtainable": false,
+    "phases": [
+      {
+        "maxLevel": 50,
+        "attributesKeyFrames": [
+          { "level": 1, "data": { "maxHp": 600, "atk": 300, "def": 40, "magicResistance": 10, "attackSpeed": 100, "baseAttackTime": 1.6 } },
+          { "level": 50, "data": { "maxHp": 800, "atk": 400, "def": 60, "magicResistance": 10, "attackSpeed": 100, "baseAttackTime": 1.6 } }
+        ]
+      }
+    ],
+    "skills": [
+      { "skillId": "sk_arty_ammo", "unlockCond": { "phase": "PHASE_0", "level": 1 } },
+      { "skillId": "sk_arty_passive", "unlockCond": { "phase": "PHASE_0", "level": 1 } },
+      { "skillId": "sk_arty_heal", "unlockCond": { "phase": "PHASE_0", "level": 1 } }
+    ],
+    "potentialRanks": {},
+    "favorKeyFrames": null
+  },
+  "char_902_boty": {
+    "name": "Boty",
+    "description": "Restores the HP of allies",
+    "rarity": "TIER_1",
+    "profession": "MEDIC",
+    "subProfessionId": "physician",
+    "isNotObtainable": false,
+    "phases": [
+      {
+        "maxLevel": 30,
+        "attributesKeyFrames": [
+          { "level": 1, "data": { "maxHp": 400, "atk": 100, "def": 20, "magicResistance": 0, "attackSpeed": 100, "baseAttackTime": 2.85 } },
+          { "level": 30, "data": { "maxHp": 500, "atk": 110, "def": 25, "magicResistance": 0, "attackSpeed": 100, "baseAttackTime": 2.85 } }
+        ]
+      }
+    ],
+    "skills": {},
+    "potentialRanks": [],
+    "favorKeyFrames": []
+  },
+  "char_903_hidden": {
+    "name": "Hidden",
+    "description": "Not obtainable",
+    "rarity": "TIER_4",
+    "profession": "WARRIOR",
+    "isNotObtainable": true,
+    "phases": [
+      { "maxLevel": 1, "attributesKeyFrames": [ { "level": 1, "data": { "atk": 1 } } ] }
+    ],
+    "skills": []
+  },
+  "token_10000_drone": {
+    "name": "Drone",
+    "rarity": "TIER_1",
+    "profession": "TOKEN",
+    "phases": [
+      { "maxLevel": 1, "attributesKeyFrames": [ { "level": 1, "data": { "atk": 1 } } ] }
+    ]
+  },
+  "char_904_trap": {
+    "name": "Crate",
+    "rarity": "TIER_1",
+    "profession": "TRAP",
+    "phases": [
+      { "maxLevel": 1, "attributesKeyFrames": [ { "level": 1, "data": { "atk": 1 } } ] }
+    ]
+  }
+}
