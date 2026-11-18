@@ -1,0 +1,86 @@
+//! Game data on the device: downloaded once from ArknightsAssets/ArknightsGamedata,
+//! converted to the compact bundle, and loaded at start-up.
+
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use dps_data::{convert, load_bundle, table_url, GameData, Tables, TABLES};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+
+/// English data only for now: avatars are looked up by English name.
+pub const SERVER: &str = "en";
+const BUNDLE: &str = "operators.json";
+
+#[derive(Clone, Serialize)]
+struct Progress {
+    step: usize,
+    steps: usize,
+    label: String,
+}
+
+fn bundle_path(dir: &Path) -> PathBuf {
+    dir.join(SERVER).join(BUNDLE)
+}
+
+/// The bundle from an earlier download, if there is one.
+pub fn load(dir: &Path) -> Option<GameData> {
+    let path = bundle_path(dir);
+    if path.exists() {
+        load_bundle(&path).ok()
+    } else {
+        None
+    }
+}
+
+/// Downloads the raw tables (about 2.3 MB compressed), converts them, saves the
+/// bundle and deletes the tables again.
+pub fn download(app: &AppHandle, dir: &Path) -> Result<GameData, String> {
+    let tables = dir.join(SERVER).join("tables");
+    fs::create_dir_all(&tables).map_err(|e| format!("can't create {}: {e}", tables.display()))?;
+    let steps = TABLES.len() + 2;
+
+    for (i, table) in TABLES.iter().enumerate() {
+        progress(app, i, steps, format!("Downloading {}", describe(table)));
+        fetch(&table_url(SERVER, table), &tables.join(table))?;
+    }
+
+    progress(app, TABLES.len(), steps, "Reading operators and skills".into());
+    let raw = Tables::load(&tables).map_err(|e| e.to_string())?;
+    let data = convert(SERVER, &raw);
+    drop(raw);
+
+    progress(app, TABLES.len() + 1, steps, "Saving".into());
+    let json = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
+    fs::write(bundle_path(dir), json).map_err(|e| format!("can't save the game data: {e}"))?;
+    // The raw tables were only needed for converting.
+    let _ = fs::remove_dir_all(&tables);
+
+    progress(app, steps, steps, format!("{} operators ready", data.operators.len()));
+    Ok(data)
+}
+
+/// Downloads `url` to `dest` through a `.part` file. ureq asks for gzip and unpacks it.
+fn fetch(url: &str, dest: &Path) -> Result<(), String> {
+    let response = ureq::get(url).call().map_err(|e| format!("downloading {url}: {e}"))?;
+    let part = dest.with_extension("part");
+    let mut file = File::create(&part).map_err(|e| format!("can't write {}: {e}", part.display()))?;
+    io::copy(&mut response.into_reader(), &mut file).map_err(|e| format!("downloading {url}: {e}"))?;
+    drop(file);
+    fs::rename(&part, dest).map_err(|e| format!("can't write {}: {e}", dest.display()))
+}
+
+fn progress(app: &AppHandle, step: usize, steps: usize, label: String) {
+    let _ = app.emit("data-progress", Progress { step, steps, label });
+}
+
+fn describe(table: &str) -> &str {
+    match table {
+        "character_table.json" => "operators",
+        "skill_table.json" => "skills",
+        "uniequip_table.json" => "modules",
+        "battle_equip_table.json" => "module stats",
+        other => other,
+    }
+}

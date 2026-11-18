@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/dps-core", "crates/dps-data", "crates/akdata"]
+# The Tauri app is its own workspace; see apps/live-dps.
+exclude = ["apps"]
 
 [workspace.package]
 edition = "2021"

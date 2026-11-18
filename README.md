@@ -21,20 +21,22 @@ or a phone mirrored to the PC).
  screen frames ─▶ recognizer ─▶ BattleEvent ─▶ Battle tracker ───▶ BattleSnapshot ─▶ overlay
                 │  (todo)                      + damage engine     (JSON)          │
                 └──────────────────────────────────────────────────┘
-   Android app (Kotlin)                                        PC app (Tauri 2)
+   Android (Tauri 2 + Kotlin plugin)                           PC (Tauri 2)
    MediaProjection capture                                     Windows Graphics Capture of the
    overlay drawn over the game                                 emulator or scrcpy window
-   JNI → dps-core (cargo-ndk)                                  transparent click-through window
+                                                               transparent click-through window
 ```
 
-Both apps are thin. They capture frames and draw the snapshot, and all the
-logic lives in the shared Rust crates, so a fix there reaches both platforms.
+One Tauri 2 app (`apps/live-dps`) serves both platforms. It captures frames
+and draws the snapshot, and all the logic lives in the shared Rust crates, so
+a fix there reaches both.
 
 | Crate | What it does |
 |---|---|
 | `crates/dps-core` | Damage formulas, stat math, and the live battle tracker |
 | `crates/dps-data` | Reads the game tables, converts them to a compact bundle, and turns an operator plus build into a tracker setup |
 | `crates/akdata` | Command-line tool: download tables and avatars, export the bundle, print an operator's DPS |
+| `apps/live-dps` | The Tauri 2 app for Android and PC: squad, operator builds and DPS (the live overlay comes next) |
 
 ## Status
 
@@ -45,9 +47,32 @@ logic lives in the shared Rust crates, so a fix there reaches both platforms.
 | Live tracker: deploy, retreat, skill on/off, 2x speed, pause, next-attack skills, instant skills | ✅ |
 | Game data import: operators, stats, potentials, trust, skills (all levels), module stats | ✅ |
 | Operator avatars from arknights.wiki.gg (base and Elite 2 art) | ✅ |
-| Screen recognizer (deploy bar, skill bars, speed and pause buttons) | ⏳ needs screenshots from the real game |
-| PC app (Tauri overlay) | ⏳ |
-| Android app (capture service + floating overlay) | ⏳ needs Android Studio + NDK |
+| App for Android and PC: squad, builds, DPS per skill, wiki avatars (`apps/live-dps`) | ✅ test builds from GitHub Actions |
+| Screen recognizer (deploy bar, skill bars, speed and pause buttons) | ⏳ needs a screen recording from the real game |
+| Live overlay (floating panel on Android, docked panel on PC) | ⏳ needs the recognizer |
+
+## Phone app
+
+GitHub builds the Android app on every push that touches `apps/live-dps` or
+the engine crates ([workflow](.github/workflows/android.yml)), so no Android
+Studio is needed. The APK goes to the **android-latest** pre-release.
+
+1. On the phone, sign in to GitHub in the browser and open the repository's
+   Releases page, then **Android test build (latest)**.
+2. Download `LiveDPS.apk` and open it. Android asks once to allow installs
+   from the browser.
+3. On first launch the app downloads the game data (about 2.5 MB) from
+   ArknightsAssets/ArknightsGamedata. Avatars come from arknights.wiki.gg as
+   operators are shown. Neither is packed into the APK.
+
+The APK is for 64-bit ARM phones (almost every phone from the last several
+years). It's signed with the development key in
+`apps/live-dps/signing/dev.p12` (password `android`), so new builds install
+over old ones. That key is public, so use a private key before publishing
+the app anywhere.
+
+To run the same app on Windows: `cd apps/live-dps`, `npm install`, then
+`npx tauri dev`.
 
 ## Try it
 
@@ -126,8 +151,10 @@ rest are flagged as approximate and are candidates for per-operator overrides.
   when unlocked.
 - Frames are scaled to 1280×720 before recognition, so templates work on any
   phone resolution.
-- Setup: Android Studio (SDK + NDK), `rustup target add aarch64-linux-android`,
-  `cargo install cargo-ndk`.
+- Builds run on GitHub Actions (see [Phone app](#phone-app)). Building
+  locally instead needs Java 17, the Android SDK command-line tools and the
+  NDK, plus `rustup target add aarch64-linux-android`. Android Studio itself
+  isn't required.
 
 **PC**
 - Captures the window of an emulator (MuMu, LDPlayer, BlueStacks), or of

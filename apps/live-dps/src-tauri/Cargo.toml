@@ -1,0 +1,33 @@
+[package]
+name = "live-dps"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Live DPS app for Android and PC: squad setup, operator builds and DPS from the shared engine."
+
+# Its own workspace, so `cargo test --workspace` at the repo root stays light.
+[workspace]
+
+[lib]
+# Android loads the app as a shared library; desktop links the rlib.
+name = "live_dps_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "2"
+base64 = "0.22"
+dps-core = { path = "../../../crates/dps-core" }
+dps-data = { path = "../../../crates/dps-data" }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

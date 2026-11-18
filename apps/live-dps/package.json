@@ -1,0 +1,13 @@
+{
+  "name": "live-dps",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Live DPS app for Android and PC. The page in ui/ needs no build step; this only pins the Tauri CLI.",
+  "license": "MIT",
+  "scripts": {
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

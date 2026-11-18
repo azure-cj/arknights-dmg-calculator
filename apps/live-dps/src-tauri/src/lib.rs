@@ -1,0 +1,144 @@
+//! Live DPS for Android and PC: pick a squad and their builds, set the enemy,
+//! and see each operator's DPS from the shared engine. The in-battle overlay
+//! comes later, once the screen reader exists.
+//!
+//! Game data and operator avatars are downloaded onto the device on first use;
+//! none of it ships inside the app.
+
+mod avatars;
+mod data;
+mod report;
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use dps_core::Enemy;
+use dps_data::{BuildChoice, GameData, OperatorData};
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State};
+
+use report::{OpDetail, OpSummary, Report};
+
+/// Most search results sent to the page at once.
+const SEARCH_LIMIT: usize = 40;
+
+struct AppState {
+    /// The app's private data folder on the device.
+    dir: PathBuf,
+    data: Mutex<Option<GameData>>,
+}
+
+impl AppState {
+    fn with_data<T>(&self, f: impl FnOnce(&GameData) -> Result<T, String>) -> Result<T, String> {
+        let data = self.data.lock().map_err(|_| "the game data couldn't be read; restart the app".to_string())?;
+        let data = data.as_ref().ok_or("the game data isn't downloaded yet")?;
+        f(data)
+    }
+
+    fn with_op<T>(&self, id: &str, f: impl FnOnce(&OperatorData) -> Result<T, String>) -> Result<T, String> {
+        self.with_data(|data| {
+            let op = data.operators.iter().find(|o| o.id == id).ok_or_else(|| format!("no operator with id {id}"))?;
+            f(op)
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct Status {
+    ready: bool,
+    server: String,
+    operators: usize,
+}
+
+fn status_of(state: &AppState) -> Status {
+    let (ready, operators) = match state.data.lock() {
+        Ok(data) => (data.is_some(), data.as_ref().map_or(0, |d| d.operators.len())),
+        Err(_) => (false, 0),
+    };
+    Status { ready, server: data::SERVER.into(), operators }
+}
+
+/// Whether the game data is on the device yet.
+#[tauri::command]
+fn status(state: State<'_, AppState>) -> Status {
+    status_of(&state)
+}
+
+/// Downloads and converts the game data. Sends `data-progress` events while it works.
+#[tauri::command]
+async fn download_data(app: AppHandle) -> Result<Status, String> {
+    let worker = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = worker.state::<AppState>();
+        let data = data::download(&worker, &state.dir)?;
+        *state.data.lock().map_err(|_| "the game data couldn't be saved; restart the app".to_string())? = Some(data);
+        Ok(status_of(&state))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Operators whose name contains `query`.
+#[tauri::command]
+fn search(state: State<'_, AppState>, query: String) -> Result<Vec<OpSummary>, String> {
+    state.with_data(|data| {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(data.search(&query).into_iter().take(SEARCH_LIMIT).map(OpSummary::from).collect())
+    })
+}
+
+/// What can be chosen for an operator: elites, levels, skills, modules.
+#[tauri::command]
+fn operator(state: State<'_, AppState>, id: String) -> Result<OpDetail, String> {
+    state.with_op(&id, |op| Ok(report::detail(op)))
+}
+
+/// A fully upgraded build, used when an operator is added to the squad.
+#[tauri::command]
+fn default_build(state: State<'_, AppState>, id: String) -> Result<BuildChoice, String> {
+    state.with_op(&id, |op| Ok(BuildChoice::maxed(op)))
+}
+
+/// Stats, normal attack DPS and every skill's numbers for one build.
+#[tauri::command]
+fn compute(state: State<'_, AppState>, id: String, build: BuildChoice, enemy: Enemy) -> Result<Report, String> {
+    state.with_op(&id, |op| report::compute(op, &build, &enemy))
+}
+
+/// The operator's avatar for `elite` as a `data:` URL, or `None` if the wiki has none.
+#[tauri::command]
+async fn avatar(app: AppHandle, id: String, elite: u8) -> Result<Option<String>, String> {
+    let worker = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = worker.state::<AppState>();
+        let (name, has_e2) = state.with_op(&id, |op| Ok((op.name.clone(), op.phases.len() > 2)))?;
+        avatars::data_url(&state.dir.join("images"), &id, &name, has_e2, elite)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let data = data::load(&dir);
+            app.manage(AppState { dir, data: Mutex::new(data) });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            status,
+            download_data,
+            search,
+            operator,
+            default_build,
+            compute,
+            avatar
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Live DPS");
+}
