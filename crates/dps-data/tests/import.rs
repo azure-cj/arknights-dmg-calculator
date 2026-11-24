@@ -5,7 +5,9 @@
 use std::path::Path;
 
 use dps_core::{DamageType, Enemy};
-use dps_data::{convert, BuildChoice, BuildError, GameData, ModuleChoice, OperatorData, SkillKind, Tables};
+use dps_data::{
+    convert, BuildChoice, BuildError, GameData, ModuleChoice, OperatorData, SkillKind, Tables, TalentWhen, FORMAT,
+};
 
 fn data() -> GameData {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -25,7 +27,7 @@ const NO_ARMOR: Enemy = Enemy { def: 0.0, res: 0.0 };
 #[test]
 fn only_playable_operators_are_imported_sorted_by_name() {
     let names: Vec<_> = data().operators.iter().map(|o| o.name.clone()).collect();
-    assert_eq!(names, ["Arty", "Boty", "Testy"]);
+    assert_eq!(names, ["Arty", "Boty", "Kira", "Testy"]);
 }
 
 #[test]
@@ -196,6 +198,45 @@ fn invalid_builds_are_rejected() {
 }
 
 #[test]
+fn talents_unlock_and_apply_by_situation() {
+    let data = data();
+    let k = op(&data, "Kira");
+    // The hidden talent and the DEF-only one are left out.
+    let names: Vec<_> = k.talents.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["Sharp Edge", "Skyward", "Battle Focus", "Cheer"]);
+    assert_eq!(k.talents[0].upgrades.iter().map(|u| u.potential).collect::<Vec<_>>(), [1, 1, 5]);
+    assert_eq!(k.talents[1].upgrades[0].description, "Increases ATK to 150% when attacking aerial targets");
+    let when: Vec<_> = k.talents.iter().map(|t| t.upgrades[0].when).collect();
+    assert_eq!(when, [TalentWhen::Always, TalentWhen::Situational, TalentWhen::DuringSkill, TalentWhen::OthersOnly]);
+
+    // E0: only the first version of Sharp Edge. ATK 500 +8%, every 1.25 s.
+    let e0 = BuildChoice { level: 50, ..Default::default() };
+    assert!(close(k.setup(&e0).unwrap().normal_dps(&NO_ARMOR), 540.0 / 1.25));
+
+    // E1 level 1: Sharp Edge becomes +10%; Battle Focus waits for level 30.
+    // The skill hits 5 times for 100% ATK.
+    let e1 = BuildChoice { elite: 1, level: 1, skill: Some(0), ..Default::default() };
+    let s = k.setup(&e1).unwrap();
+    assert!(close(s.normal_dps(&NO_ARMOR), 550.0 / 1.25));
+    assert!(close(s.skill_dps(&NO_ARMOR), 550.0 * 5.0 / 1.25));
+
+    // Level 70: Battle Focus adds ASPD +25, only while the skill is active.
+    let e1 = BuildChoice { level: 70, ..e1 };
+    let s = k.setup(&e1).unwrap();
+    assert!(close(s.normal_dps(&NO_ARMOR), 550.0 / 1.25));
+    assert!(close(s.skill_dps(&NO_ARMOR), 550.0 * 5.0 / (1.25 / 1.25)));
+
+    // Skyward counts only when turned on. Cheer only buffs Snipers, so
+    // turning it on changes nothing.
+    let on = BuildChoice { talents_on: vec![1, 3], ..e1.clone() };
+    assert!(close(k.setup(&on).unwrap().normal_dps(&NO_ARMOR), 550.0 * 1.5 / 1.25));
+
+    // Potential 5 upgrades Sharp Edge to +12%.
+    let p5 = BuildChoice { potential: 5, ..e1 };
+    assert!(close(k.setup(&p5).unwrap().normal_dps(&NO_ARMOR), 560.0 / 1.25));
+}
+
+#[test]
 fn search_by_id_name_and_part_of_name() {
     let data = data();
     assert_eq!(data.search("char_901_arty")[0].name, "Arty");
@@ -207,7 +248,12 @@ fn search_by_id_name_and_part_of_name() {
 #[test]
 fn bundle_round_trips_through_json() {
     let data = data();
+    assert_eq!(data.format, FORMAT);
     let json = serde_json::to_string(&data).unwrap();
     let back: GameData = serde_json::from_str(&json).unwrap();
     assert_eq!(back, data);
+
+    // Bundles from before formats were numbered still load, as format 0.
+    let old = r#"{"server":"en","operators":[]}"#;
+    assert_eq!(serde_json::from_str::<GameData>(old).unwrap().format, 0);
 }

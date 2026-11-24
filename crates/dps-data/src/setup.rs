@@ -5,7 +5,7 @@ use std::fmt;
 use dps_core::{AttackProfile, Attributes, Build, OperatorSetup, ProcSkill};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{OperatorData, SkillData, SkillKind, SkillLevel, SpRecovery};
+use crate::model::{OperatorData, SkillData, SkillKind, SkillLevel, SpRecovery, TalentUpgrade};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleChoice {
@@ -33,6 +33,9 @@ pub struct BuildChoice {
     pub module: Option<ModuleChoice>,
     /// The most enemies a multi-target skill is assumed to hit.
     pub targets: f64,
+    /// Situational talents the player has turned on, as 0-based indices into
+    /// [`OperatorData::talents`]. Other talents apply by themselves.
+    pub talents_on: Vec<usize>,
 }
 
 impl Default for BuildChoice {
@@ -46,6 +49,7 @@ impl Default for BuildChoice {
             skill_level: 1,
             module: None,
             targets: 1.0,
+            talents_on: Vec::new(),
         }
     }
 }
@@ -167,10 +171,20 @@ impl OperatorData {
         Ok(Some((skill, level)))
     }
 
+    /// Each talent's unlocked version for this build, by index into
+    /// [`OperatorData::talents`]. Locked talents are left out.
+    pub fn unlocked_talents(&self, c: &BuildChoice) -> impl Iterator<Item = (usize, &TalentUpgrade)> {
+        let (elite, level, potential) = (c.elite, c.level, c.potential);
+        self.talents
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, t)| t.upgrade_for(elite, level, potential).map(|u| (i, u)))
+    }
+
     /// Everything the live tracker needs for this operator and build.
     pub fn setup(&self, c: &BuildChoice) -> Result<OperatorSetup, BuildError> {
         let stats = self.stats(c)?;
-        let normal = AttackProfile {
+        let base = AttackProfile {
             damage_type: self.damage_type,
             base_atk: stats.atk,
             base_interval: stats.base_attack_time,
@@ -178,18 +192,33 @@ impl OperatorData {
             damage_mult: if self.deals_damage { 1.0 } else { 0.0 },
             ..AttackProfile::default()
         };
+
+        // Talents: `normal` is how the operator attacks with no skill active,
+        // `skill_base` the starting point while a skill is active.
+        let (mut normal, mut skill_base) = (base.clone(), base);
+        for (i, talent) in self.unlocked_talents(c) {
+            let (outside_skill, during_skill) = talent.when.counts(c.talents_on.contains(&i));
+            if outside_skill {
+                normal = talent.effects.apply(&normal, c.targets);
+            }
+            if during_skill {
+                skill_base = talent.effects.apply(&skill_base, c.targets);
+            }
+        }
+
         let mut setup = OperatorSetup {
             id: self.id.clone(),
             name: self.name.clone(),
-            skill: normal.clone(),
             normal,
+            skill: skill_base.clone(),
             ..OperatorSetup::default()
         };
 
         if let Some((_, level)) = self.chosen_skill(c)? {
-            let boosted = level.apply(&setup.normal, c.targets);
             match level.kind {
-                SkillKind::Timed | SkillKind::Ammo | SkillKind::Passive => setup.skill = boosted,
+                SkillKind::Timed | SkillKind::Ammo | SkillKind::Passive => {
+                    setup.skill = level.apply(&skill_base, c.targets);
+                }
                 SkillKind::Proc => {
                     // Attack-charged: the skill fires on the attack after `sp_cost`
                     // charging attacks. Time-charged: roughly once per `sp_cost` seconds.
@@ -197,9 +226,10 @@ impl OperatorData {
                         SpRecovery::Attack => level.sp_cost + 1.0,
                         _ => level.sp_cost / setup.normal.attack_interval() + 1.0,
                     };
-                    setup.proc_skill = Some(ProcSkill { profile: boosted, every_attacks: every.max(1.0) });
+                    let profile = level.apply(&setup.normal, c.targets);
+                    setup.proc_skill = Some(ProcSkill { profile, every_attacks: every.max(1.0) });
                 }
-                SkillKind::Burst => setup.burst = Some(boosted),
+                SkillKind::Burst => setup.burst = Some(level.apply(&skill_base, c.targets)),
                 SkillKind::Utility => {}
             }
         }

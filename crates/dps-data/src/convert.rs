@@ -6,8 +6,12 @@ use std::path::{Path, PathBuf};
 use dps_core::{Attributes, DamageType, PhaseStats};
 use serde::de::DeserializeOwned;
 
-use crate::model::{GameData, ModuleData, OperatorData, SkillData, SkillEffects, SkillKind, SkillLevel, SpRecovery};
+use crate::model::{
+    Effects, GameData, ModuleData, OperatorData, SkillData, SkillKind, SkillLevel, SpRecovery, TalentData,
+    TalentUpgrade, FORMAT,
+};
 use crate::raw;
+use crate::text::{self, Owner};
 
 pub const CHARACTER_TABLE: &str = "character_table.json";
 pub const SKILL_TABLE: &str = "skill_table.json";
@@ -55,6 +59,33 @@ const IGNORED_KEYS: &[&str] = &[
     "duration",
     "sp",
 ];
+
+/// Talent parameters that only say when or how often an effect happens, or
+/// change something other than damage dealt.
+const TALENT_IGNORED_KEYS: &[&str] = &[
+    "cnt",
+    "count",
+    "times",
+    "delay",
+    "sp_recovery_per_sec",
+    "min_sp_recovery_per_sec",
+    "min_hp_ratio",
+    "min_def",
+];
+
+/// An ignored key or a variant of one (`sluggish_addition`, `stun_duration`).
+fn is_ignored_key(key: &str) -> bool {
+    IGNORED_KEYS.iter().any(|k| key == *k || key.strip_prefix(k).is_some_and(|rest| rest.starts_with('_')))
+}
+
+/// Parameters named like `defdown_duration`, `trigger_damage_count`,
+/// `talent_range_flag` or `runtime_cost` are timings, counts, switches and DP
+/// costs.
+fn is_bookkeeping_key(key: &str) -> bool {
+    key != "max_stack_cnt"
+        && (["duration", "_cnt", "_count", "_num", "_flag", "_radius", "interval"].iter().any(|s| key.ends_with(s))
+            || key.contains("cost"))
+}
 
 /// The raw tables for one server.
 #[derive(Clone, Debug)]
@@ -130,7 +161,7 @@ pub fn convert(server: &str, tables: &Tables) -> GameData {
         .map(|(id, c)| convert_operator(id, c, tables))
         .collect();
     operators.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-    GameData { server: server.to_owned(), operators }
+    GameData { format: FORMAT, server: server.to_owned(), operators }
 }
 
 fn is_playable(id: &str, c: &raw::Character) -> bool {
@@ -153,7 +184,7 @@ fn convert_operator(id: &str, c: &raw::Character, tables: &Tables) -> OperatorDa
         .map(|f| attributes(&f.data))
         .unwrap_or_default();
 
-    OperatorData {
+    let mut op = OperatorData {
         id: id.to_owned(),
         name: c.name.clone(),
         rarity: parse_rarity(&c.rarity),
@@ -165,7 +196,229 @@ fn convert_operator(id: &str, c: &raw::Character, tables: &Tables) -> OperatorDa
         potentials: c.potential_ranks.iter().map(potential_bonus).collect(),
         skills: c.skills.iter().filter_map(|s| convert_skill(s, tables)).collect(),
         modules: convert_modules(id, tables),
+        talents: Vec::new(),
+    };
+    let owner = Owner { name: &op.name, class: op.class_name(), rarity: op.rarity };
+    op.talents = convert_talents(&c.talents, &owner);
+    op
+}
+
+/// Talents that change damage, each with its versions in game order. Hidden
+/// talents (game mechanics with no text) are skipped.
+fn convert_talents(talents: &[raw::Talent], owner: &Owner) -> Vec<TalentData> {
+    talents
+        .iter()
+        .filter_map(|t| {
+            let shown: Vec<_> = t.candidates.iter().filter(|c| !c.is_hide_talent).collect();
+            let upgrades: Vec<TalentUpgrade> = shown.iter().map(|c| convert_talent_upgrade(c, owner)).collect();
+            if upgrades.iter().all(|u| u.effects.is_none() && u.unhandled.is_empty()) {
+                return None;
+            }
+            let name = shown.iter().rev().find_map(|c| c.name.clone()).unwrap_or_default();
+            Some(TalentData { name, upgrades })
+        })
+        .collect()
+}
+
+fn convert_talent_upgrade(c: &raw::TalentCandidate, owner: &Owner) -> TalentUpgrade {
+    let description = strip_tags(c.description.as_deref().unwrap_or("")).trim().to_owned();
+    let (effects, unhandled) = talent_effects(&c.blackboard, &description);
+    TalentUpgrade {
+        unlock_elite: parse_phase(&c.unlock_condition.phase),
+        unlock_level: c.unlock_condition.level,
+        potential: c.required_potential_rank.saturating_add(1).min(6),
+        when: text::talent_when(&description, owner, &effects),
+        description,
+        effects,
+        unhandled,
     }
+}
+
+/// Reads a talent's parameters. Talents reuse skill parameter names, but what
+/// some of them mean depends on the text:
+///
+/// - with a `prob` and text like "chance to increase ATK to 160%", `atk_scale`
+///   (or `atk`) is a critical hit;
+/// - an `atk_scale` of 100% or less, or one the text calls "additional", is a
+///   separate hit, which isn't modeled;
+/// - `atk` of 2 or more is flat ATK ("ATK +30"), and a `damage_scale` under 1
+///   with "more damage" is a bonus ("+15%" stored as 0.15);
+/// - negative `atk`/`attack_speed` aimed at enemies are debuffs on them, and
+///   negative `def`/`magic_resistance` aimed at enemies work like ignoring DEF/RES;
+/// - a value for a stat the text never mentions is the game's bookkeeping.
+fn talent_effects(board: &[raw::Blackboard], description: &str) -> (Effects, Vec<String>) {
+    // A talent that never mentions damage can't change it, whatever its
+    // parameters are (DP, summons, healing, damage taken).
+    if !text::about_damage(description) {
+        return (Effects::default(), Vec::new());
+    }
+    // `attack@atk` and `talent@atk` repeat `atk` for the game's scripts.
+    let mut params: Vec<(&str, f64)> = Vec::new();
+    for b in board.iter() {
+        let key = ["attack@", "talent@"].iter().find_map(|p| b.key.strip_prefix(p)).unwrap_or(&b.key);
+        if !params.iter().any(|(k, _)| *k == key) {
+            params.push((key, b.value));
+        }
+    }
+    let get = |key: &str| params.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+    let lower = text::normalize(description);
+    let says = |words: &[&str]| words.iter().any(|w| text::has_word(&lower, w));
+    let says_atk = says(&["atk", "damage"]);
+    let says_aspd = says(&["aspd"]) || lower.contains("attack speed");
+    let says_def = says(&["def"]);
+    let says_res = says(&["res"]) || lower.contains("resistance");
+
+    let prob = get("prob").or_else(|| get("prob1"));
+    let boost = text::chance_to_boost(description);
+    let chance = lower.contains("chance");
+    let stacks = get("max_stack_cnt").filter(|n| *n >= 1.0).unwrap_or(1.0);
+    let at_enemies = text::aims_at_enemies(description);
+    // A chance-based effect that lasts ("for 5 seconds") is up more often
+    // than its chance says.
+    let lasting = params.iter().any(|(k, v)| k.ends_with("duration") && *v > 0.0);
+
+    let mut e = Effects::default();
+    let mut unhandled: Vec<String> = Vec::new();
+    let mut applied: Vec<&str> = Vec::new();
+    let (mut used_prob, mut used_stacks, mut rough_prob) = (false, false, false);
+    // Averages a debuff or DEF/RES ignore that only happens by chance. Damage
+    // isn't linear in DEF, so the average is approximate.
+    let by_chance = |v: f64| match prob {
+        Some(p) if chance => (v * p, true),
+        _ => (v, false),
+    };
+    for &(key, v) in &params {
+        match key {
+            "atk" | "min_atk" | "atk_scale" if !says_atk => {}
+            "attack_speed" | "min_attack_speed" if !says_aspd => {}
+            "base_attack_time" if !lower.contains("interval") => {}
+            "def_penetrate" | "def_penetrate_fixed" if !says_def => {}
+            "magic_resist_penetrate" | "magic_resist_penetrate_fixed" if !says_res => {}
+            "damage_scale" if !(says_atk || lower.contains("fragil")) => {}
+
+            "atk" | "attack_speed" if v < 0.0 && at_enemies => {}
+            // "Gains up to +52% ATK Tenacity" has only a minimum; with a
+            // maximum too the bonus scales between them.
+            "min_atk" if get("max_atk").is_some() => unhandled.push(key.to_owned()),
+            "atk" | "min_atk" if v.abs() >= 2.0 => {
+                e.atk_flat += v * stacks;
+                used_stacks = true;
+                applied.push(key);
+            }
+            "atk" if prob.is_some() && boost => {
+                e.crit_chance = prob.unwrap_or_default();
+                e.crit_scale = 1.0 + v;
+                used_prob = true;
+                applied.push(key);
+            }
+            "atk" | "min_atk" => {
+                e.atk_pct += v * stacks;
+                used_stacks = true;
+                applied.push(key);
+            }
+            "attack_speed" | "min_attack_speed" => {
+                e.aspd += v * stacks;
+                used_stacks = true;
+                applied.push(key);
+            }
+            "base_attack_time" => {
+                e.interval_delta += v;
+                applied.push(key);
+            }
+            "atk_scale" if v <= 1.0 => unhandled.push(key.to_owned()),
+            "atk_scale" if prob.is_some() && boost => {
+                e.crit_chance = prob.unwrap_or_default();
+                e.crit_scale = v;
+                used_prob = true;
+                applied.push(key);
+            }
+            "atk_scale" if text::is_extra_hit(description) => unhandled.push(key.to_owned()),
+            "atk_scale" => {
+                e.atk_scale *= v;
+                applied.push(key);
+            }
+            "damage_scale" if text::is_separate_hit(description) => unhandled.push(key.to_owned()),
+            "damage_scale" => {
+                let more = lower.contains("more") || lower.contains('+') || lower.contains("increase");
+                let bonus = if v < 1.0 && more { v } else { v - 1.0 } * stacks;
+                used_stacks = true;
+                match prob {
+                    // Damage multipliers are linear, so averaging them over
+                    // the chance is exact unless the effect lasts.
+                    Some(p) if boost => {
+                        e.damage_mult *= 1.0 + p * bonus;
+                        used_prob = true;
+                        rough_prob |= lasting;
+                        applied.push(key);
+                    }
+                    Some(_) if chance => unhandled.push(key.to_owned()),
+                    _ => {
+                        e.damage_mult *= 1.0 + bonus;
+                        applied.push(key);
+                    }
+                }
+            }
+            "def_penetrate" | "def_penetrate_fixed" | "magic_resist_penetrate" | "magic_resist_penetrate_fixed" => {
+                let (v, rough) = by_chance(v);
+                let v = v * stacks;
+                used_prob |= rough;
+                rough_prob |= rough;
+                used_stacks = true;
+                match key {
+                    "def_penetrate" => e.def_ignore_pct += v,
+                    "def_penetrate_fixed" => e.def_ignore_flat += v,
+                    "magic_resist_penetrate" => e.res_ignore_pct += v,
+                    _ => e.res_ignore_flat += v,
+                }
+                applied.push(key);
+            }
+            "def" | "magic_resistance" if v < 0.0 && at_enemies && (if key == "def" { says_def } else { says_res }) => {
+                // Lowering the target's DEF or RES works like ignoring it.
+                // Values under 1 are percentages ("DEF -10%"), others flat ("RES -15").
+                let (amount, rough) = by_chance(-v);
+                let amount = amount * stacks;
+                used_prob |= rough;
+                rough_prob |= rough;
+                used_stacks = true;
+                match (key, -v < 1.0) {
+                    ("def", true) => e.def_ignore_pct += amount,
+                    ("def", false) => e.def_ignore_flat += amount,
+                    (_, true) => e.res_ignore_pct += amount,
+                    (_, false) => e.res_ignore_flat += amount,
+                }
+                applied.push(key);
+            }
+            // The operator's own DEF and RES don't change damage dealt.
+            "def" | "magic_resistance" => {}
+            "prob" | "prob1" | "max_stack_cnt" => {}
+            // Other chances ("increases to 50% when ...") are checked below.
+            k if k.starts_with("prob") => {}
+            // A weight threshold: "enemies with weight 3 or more".
+            "value" if lower.contains("weight") => {}
+            k if is_ignored_key(k) || TALENT_IGNORED_KEYS.contains(&k) || is_bookkeeping_key(k) => {}
+            k => unhandled.push(k.to_owned()),
+        }
+    }
+    if used_prob {
+        // "The chance increases to 30% when the skill is active."
+        let other_chances = params.iter().filter(|(k, _)| k.starts_with("prob") && !matches!(*k, "prob" | "prob1"));
+        unhandled.extend(other_chances.map(|(k, _)| k.to_string()));
+    }
+    if rough_prob {
+        unhandled.push("prob".to_owned());
+    }
+    if stacks > 1.0 && !used_stacks {
+        unhandled.push("max_stack_cnt".to_owned());
+    }
+    // "Each attack randomly triggers one of the following": which effect
+    // applies isn't known, so none is counted.
+    if text::is_random_effect(description) && !applied.is_empty() {
+        unhandled.extend(applied.iter().map(|k| k.to_string()));
+        e = Effects::default();
+    }
+    unhandled.sort();
+    unhandled.dedup();
+    (e, unhandled)
 }
 
 fn attributes(d: &raw::AttributeData) -> Attributes {
@@ -221,7 +474,8 @@ fn convert_skill(cs: &raw::CharSkill, tables: &Tables) -> Option<SkillData> {
 
 fn convert_level(l: &raw::SkillLevel) -> SkillLevel {
     let is_ammo = l.duration_type == "AMMO";
-    let mut e = SkillEffects::default();
+    let template = text::normalize(l.description.as_deref().unwrap_or(""));
+    let mut e = Effects::default();
     let mut unhandled = Vec::new();
     let mut ammo = None;
     let mut damaging = false;
@@ -253,7 +507,13 @@ fn convert_level(l: &raw::SkillLevel) -> SkillLevel {
             // Raising your own DEF/RES doesn't change damage dealt. A negative
             // value can be a self-debuff or an enemy debuff, so it's flagged.
             "def" | "magic_resistance" if v >= 0.0 => {}
+            // "the damage dealt by every attack is only {damage_scale:0%}";
+            // conditional ones ("to enemies below 50% HP") stay flagged.
+            "damage_scale" if text::placeholder_is_plain_damage(&template, &b.key) => e.damage_mult *= v,
             k if IGNORED_KEYS.contains(&k) => {}
+            // The description says what it is: "Can store {ct} charges",
+            // "{prob:0%} Physical Dodge", "{value} DP".
+            _ if text::placeholder(&template, &b.key).is_some() => {}
             _ => unhandled.push(b.key.clone()),
         }
     }

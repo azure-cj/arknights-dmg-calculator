@@ -117,6 +117,35 @@ pub struct Character {
     pub potential_ranks: List<PotentialRank>,
     #[serde(default)]
     pub favor_key_frames: List<KeyFrame>,
+    #[serde(default)]
+    pub talents: List<Talent>,
+}
+
+/// One talent slot. Each candidate is a version of the talent that unlocks at
+/// some promotion, level and potential.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Talent {
+    #[serde(default)]
+    pub candidates: List<TalentCandidate>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TalentCandidate {
+    pub unlock_condition: UnlockCond,
+    /// 0-based: 0 is potential 1.
+    #[serde(default)]
+    pub required_potential_rank: u8,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Already filled in with this candidate's numbers.
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub blackboard: List<Blackboard>,
+    /// Hidden talents are game mechanics with no name or text.
+    #[serde(default)]
+    pub is_hide_talent: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]

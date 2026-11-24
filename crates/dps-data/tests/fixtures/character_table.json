@@ -90,6 +90,69 @@
     "potentialRanks": [],
     "favorKeyFrames": []
   },
+  "char_905_kira": {
+    "name": "Kira",
+    "description": "Blocks <@ba.kw>2</> enemies",
+    "rarity": "TIER_4",
+    "profession": "WARRIOR",
+    "subProfessionId": "fighter",
+    "isNotObtainable": false,
+    "phases": [
+      {
+        "maxLevel": 50,
+        "attributesKeyFrames": [
+          { "level": 1, "data": { "maxHp": 1000, "atk": 500, "def": 100, "magicResistance": 0, "attackSpeed": 100, "baseAttackTime": 1.25 } },
+          { "level": 50, "data": { "maxHp": 1000, "atk": 500, "def": 100, "magicResistance": 0, "attackSpeed": 100, "baseAttackTime": 1.25 } }
+        ]
+      },
+      {
+        "maxLevel": 70,
+        "attributesKeyFrames": [
+          { "level": 1, "data": { "maxHp": 1000, "atk": 500, "def": 100, "magicResistance": 0, "attackSpeed": 100, "baseAttackTime": 1.25 } },
+          { "level": 70, "data": { "maxHp": 1000, "atk": 500, "def": 100, "magicResistance": 0, "attackSpeed": 100, "baseAttackTime": 1.25 } }
+        ]
+      }
+    ],
+    "skills": [
+      { "skillId": "sk_test_timed", "unlockCond": { "phase": "PHASE_1", "level": 1 } }
+    ],
+    "potentialRanks": [],
+    "favorKeyFrames": [],
+    "talents": [
+      {
+        "candidates": [
+          { "unlockCondition": { "phase": "PHASE_0", "level": 1 }, "requiredPotentialRank": 0, "name": "Sharp Edge", "description": "ATK <@ba.talpu>+8%</>", "blackboard": [ { "key": "atk", "value": 0.08 } ], "isHideTalent": false },
+          { "unlockCondition": { "phase": "PHASE_1", "level": 1 }, "requiredPotentialRank": 0, "name": "Sharp Edge", "description": "ATK <@ba.talpu>+10%</>", "blackboard": [ { "key": "atk", "value": 0.1 } ], "isHideTalent": false },
+          { "unlockCondition": { "phase": "PHASE_1", "level": 1 }, "requiredPotentialRank": 4, "name": "Sharp Edge", "description": "ATK <@ba.talpu>+12%</> <@ba.talpu>(+2%)</>", "blackboard": [ { "key": "atk", "value": 0.12 } ], "isHideTalent": false }
+        ]
+      },
+      {
+        "candidates": [
+          { "unlockCondition": { "phase": "PHASE_1", "level": 1 }, "requiredPotentialRank": 0, "name": "Skyward", "description": "Increases ATK to <@ba.talpu>150%</> when attacking <@ba.kw>aerial</> targets", "blackboard": [ { "key": "atk_scale", "value": 1.5 } ], "isHideTalent": false }
+        ]
+      },
+      {
+        "candidates": [
+          { "unlockCondition": { "phase": "PHASE_1", "level": 30 }, "requiredPotentialRank": 0, "name": "Battle Focus", "description": "When skill is active, ASPD <@ba.talpu>+25</>", "blackboard": [ { "key": "attack_speed", "value": 25 } ], "isHideTalent": false }
+        ]
+      },
+      {
+        "candidates": [
+          { "unlockCondition": { "phase": "PHASE_0", "level": 1 }, "requiredPotentialRank": 0, "name": "Cheer", "description": "When deployed, all [Sniper] Operators gain <@ba.talpu>+10%</> ATK", "blackboard": [ { "key": "atk", "value": 0.1 } ], "isHideTalent": false }
+        ]
+      },
+      {
+        "candidates": [
+          { "unlockCondition": { "phase": "PHASE_0", "level": 1 }, "requiredPotentialRank": 0, "name": "Stout", "description": "DEF <@ba.talpu>+10%</>", "blackboard": [ { "key": "def", "value": 0.1 } ], "isHideTalent": false }
+        ]
+      },
+      {
+        "candidates": [
+          { "unlockCondition": { "phase": "PHASE_0", "level": 1 }, "requiredPotentialRank": 0, "name": null, "description": null, "blackboard": [ { "key": "atk", "value": 0.5 } ], "isHideTalent": true }
+        ]
+      }
+    ]
+  },
   "char_903_hidden": {
     "name": "Hidden",
     "description": "Not obtainable",

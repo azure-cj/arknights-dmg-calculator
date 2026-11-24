@@ -9,8 +9,15 @@ use serde::{Deserialize, Serialize};
 /// Attack intervals never drop below this, however many interval reductions stack.
 pub const MIN_INTERVAL: f64 = 0.05;
 
+/// The bundle format [`crate::convert()`] writes. Raised whenever a bundle's
+/// contents change, so apps know to convert the tables again.
+pub const FORMAT: u32 = 1;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GameData {
+    /// Bundles written before formats were numbered are format 0.
+    #[serde(default)]
+    pub format: u32,
     /// Which server the data came from: `en`, `cn`, `jp`, `kr` or `tw`.
     pub server: String,
     pub operators: Vec<OperatorData>,
@@ -50,6 +57,11 @@ pub struct OperatorData {
     pub potentials: Vec<Attributes>,
     pub skills: Vec<SkillData>,
     pub modules: Vec<ModuleData>,
+    /// Talents that change this operator's damage or buff other operators'
+    /// damage, in game order. Talents that only heal, defend or give DP are
+    /// left out.
+    #[serde(default)]
+    pub talents: Vec<TalentData>,
 }
 
 impl OperatorData {
@@ -124,7 +136,7 @@ pub struct SkillLevel {
     pub ammo: Option<f64>,
     /// Set when the skill makes the operator deal a different damage type.
     pub damage_type: Option<DamageType>,
-    pub effects: SkillEffects,
+    pub effects: Effects,
     /// Skill parameters that can change damage but aren't modeled. When this
     /// isn't empty, the skill's numbers are approximate.
     pub unhandled: Vec<String>,
@@ -139,30 +151,22 @@ impl SkillLevel {
     /// The attack profile while this skill applies. `targets` caps how many
     /// enemies a multi-target skill is assumed to hit.
     pub fn apply(&self, base: &AttackProfile, targets: f64) -> AttackProfile {
-        let e = &self.effects;
         AttackProfile {
             damage_type: self.damage_type.unwrap_or(base.damage_type),
-            atk_pct: base.atk_pct + e.atk_pct,
-            atk_scale: base.atk_scale * e.atk_scale,
-            aspd: base.aspd + e.aspd,
-            base_interval: (base.base_interval + e.interval_delta).max(MIN_INTERVAL),
-            hits_per_attack: e.hits.unwrap_or(base.hits_per_attack),
-            targets: e.max_targets.map_or(base.targets, |max| max.min(targets.max(1.0))),
-            def_ignore_pct: base.def_ignore_pct + e.def_ignore_pct,
-            def_ignore_flat: base.def_ignore_flat + e.def_ignore_flat,
-            res_ignore_pct: base.res_ignore_pct + e.res_ignore_pct,
-            res_ignore_flat: base.res_ignore_flat + e.res_ignore_flat,
-            ..base.clone()
+            ..self.effects.apply(base, targets)
         }
     }
 }
 
-/// The modeled parts of a skill, read from its parameters.
+/// Changes to how an operator attacks, read from a skill's or talent's
+/// parameters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SkillEffects {
+pub struct Effects {
     /// `atk`: "+X% ATK".
     pub atk_pct: f64,
+    /// Flat ATK added before percentage bonuses ("ATK +30 per enemy defeated").
+    pub atk_flat: f64,
     /// `atk_scale`: "deals X% ATK" / "ATK increases to X%".
     pub atk_scale: f64,
     /// `attack_speed`: "+X ASPD".
@@ -177,12 +181,18 @@ pub struct SkillEffects {
     pub def_ignore_flat: f64,
     pub res_ignore_pct: f64,
     pub res_ignore_flat: f64,
+    /// "X% chance to increase ATK to Y%": the chance, and Y as a multiplier.
+    pub crit_chance: f64,
+    pub crit_scale: f64,
+    /// `damage_scale`: "deals X% damage"; multiplies damage after DEF and RES.
+    pub damage_mult: f64,
 }
 
-impl Default for SkillEffects {
+impl Default for Effects {
     fn default() -> Self {
         Self {
             atk_pct: 0.0,
+            atk_flat: 0.0,
             atk_scale: 1.0,
             aspd: 0.0,
             interval_delta: 0.0,
@@ -192,6 +202,113 @@ impl Default for SkillEffects {
             def_ignore_flat: 0.0,
             res_ignore_pct: 0.0,
             res_ignore_flat: 0.0,
+            crit_chance: 0.0,
+            crit_scale: 1.0,
+            damage_mult: 1.0,
+        }
+    }
+}
+
+impl Effects {
+    /// True when these effects don't change damage at all.
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// `base` with these effects added. ATK % and ASPD bonuses add up, while
+    /// multipliers multiply. `targets` caps how many enemies a multi-target
+    /// effect is assumed to hit.
+    pub fn apply(&self, base: &AttackProfile, targets: f64) -> AttackProfile {
+        let (crit_chance, crit_scale) = if self.crit_chance > 0.0 {
+            (self.crit_chance, self.crit_scale)
+        } else {
+            (base.crit_chance, base.crit_scale)
+        };
+        AttackProfile {
+            atk_pct: base.atk_pct + self.atk_pct,
+            flat_atk: base.flat_atk + self.atk_flat,
+            atk_scale: base.atk_scale * self.atk_scale,
+            aspd: base.aspd + self.aspd,
+            base_interval: (base.base_interval + self.interval_delta).max(MIN_INTERVAL),
+            hits_per_attack: self.hits.unwrap_or(base.hits_per_attack),
+            targets: self.max_targets.map_or(base.targets, |max| max.min(targets.max(1.0))),
+            def_ignore_pct: base.def_ignore_pct + self.def_ignore_pct,
+            def_ignore_flat: base.def_ignore_flat + self.def_ignore_flat,
+            res_ignore_pct: base.res_ignore_pct + self.res_ignore_pct,
+            res_ignore_flat: base.res_ignore_flat + self.res_ignore_flat,
+            damage_mult: base.damage_mult * self.damage_mult,
+            crit_chance,
+            crit_scale,
+            ..base.clone()
+        }
+    }
+}
+
+/// One talent. Its upgrades unlock with promotion, level and potential, and
+/// the last one a build has unlocked is the one that applies.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TalentData {
+    pub name: String,
+    /// In the game's order, which is also the order they take over in.
+    pub upgrades: Vec<TalentUpgrade>,
+}
+
+impl TalentData {
+    /// The version of this talent a build has, or `None` while it's locked.
+    pub fn upgrade_for(&self, elite: u8, level: u32, potential: u8) -> Option<&TalentUpgrade> {
+        self.upgrades.iter().rev().find(|u| u.is_unlocked(elite, level, potential))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TalentUpgrade {
+    pub unlock_elite: u8,
+    pub unlock_level: u32,
+    /// Lowest potential (1 to 6) with this version.
+    pub potential: u8,
+    /// The game's text for this version, with formatting tags removed.
+    pub description: String,
+    pub effects: Effects,
+    pub when: TalentWhen,
+    /// Parameters that can change damage but aren't modeled. When this isn't
+    /// empty, the talent's effect is approximate.
+    pub unhandled: Vec<String>,
+}
+
+impl TalentUpgrade {
+    pub fn is_unlocked(&self, elite: u8, level: u32, potential: u8) -> bool {
+        let promoted = elite > self.unlock_elite || (elite == self.unlock_elite && level >= self.unlock_level);
+        promoted && potential >= self.potential
+    }
+}
+
+/// When a talent changes this operator's damage, as read from its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TalentWhen {
+    /// All the time.
+    Always,
+    /// Only while this operator's skill is active.
+    DuringSkill,
+    /// Only while no skill is active.
+    OutsideSkill,
+    /// Depends on the fight: the enemy, positions, HP, kills, time on the
+    /// field. Counted only when the player turns it on.
+    Situational,
+    /// Only buffs other operators.
+    OthersOnly,
+}
+
+impl TalentWhen {
+    /// Whether the talent counts (outside skills, during skills). `on` is
+    /// whether the player turned it on, which only situational talents need.
+    pub fn counts(self, on: bool) -> (bool, bool) {
+        match self {
+            Self::Always => (true, true),
+            Self::OutsideSkill => (true, false),
+            Self::DuringSkill => (false, true),
+            Self::Situational => (on, on),
+            Self::OthersOnly => (false, false),
         }
     }
 }

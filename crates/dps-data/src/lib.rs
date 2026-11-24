@@ -9,21 +9,25 @@
 //!    operator, and call [`OperatorData::setup`] with the player's
 //!    [`BuildChoice`] to get the profiles the live tracker uses.
 //!
-//! Skills are read generically from their parameters. Anything that can change
-//! damage but isn't modeled is listed in [`SkillLevel::unhandled`], so the
-//! apps can mark those numbers as approximate. Talents, traits and module
-//! trait/talent upgrades aren't applied yet.
+//! Skills and talents are read generically from their parameters, with the
+//! game's own descriptions deciding what a parameter means where its name
+//! alone doesn't (charges, dodge chances, conditions). Anything that can
+//! change damage but isn't modeled is listed in `unhandled`, so the apps can
+//! mark those numbers as approximate. Traits and module trait/talent upgrades
+//! aren't applied yet.
 
 pub mod convert;
 pub mod images;
 pub mod model;
 pub mod raw;
 mod setup;
+mod text;
 
 pub use convert::{convert, load_bundle, LoadError, Tables, TABLES};
 pub use images::{ImageIndex, ImageKind, OperatorImages};
 pub use model::{
-    GameData, ModuleData, OperatorData, SkillData, SkillEffects, SkillKind, SkillLevel, SpRecovery,
+    Effects, GameData, ModuleData, OperatorData, SkillData, SkillKind, SkillLevel, SpRecovery, TalentData,
+    TalentUpgrade, TalentWhen, FORMAT,
 };
 pub use setup::{BuildChoice, BuildError, ModuleChoice};
 

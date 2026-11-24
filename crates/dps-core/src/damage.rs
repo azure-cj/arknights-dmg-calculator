@@ -57,6 +57,10 @@ pub struct AttackProfile {
     pub res_ignore_flat: f64,
     /// Product of damage-dealt and damage-taken multipliers (fragile, etc.).
     pub damage_mult: f64,
+    /// Chance (0.0..=1.0) that a hit's value is multiplied by `crit_scale`,
+    /// as in "20% chance to increase ATK to 160%". Damage is averaged over it.
+    pub crit_chance: f64,
+    pub crit_scale: f64,
 }
 
 impl Default for AttackProfile {
@@ -76,6 +80,8 @@ impl Default for AttackProfile {
             res_ignore_pct: 0.0,
             res_ignore_flat: 0.0,
             damage_mult: 1.0,
+            crit_chance: 0.0,
+            crit_scale: 1.0,
         }
     }
 }
@@ -101,9 +107,22 @@ impl AttackProfile {
         (enemy.res * (1.0 - self.res_ignore_pct) - self.res_ignore_flat).clamp(0.0, RES_MAX)
     }
 
-    /// Damage one hit deals to `enemy`.
+    /// Damage one hit deals to `enemy`, averaged over critical hits.
     pub fn hit_damage(&self, enemy: &Enemy) -> f64 {
         let hit = self.hit_value();
+        let normal = self.damage_from(hit, enemy);
+        let chance = self.crit_chance.clamp(0.0, 1.0);
+        if chance > 0.0 {
+            // DEF is subtracted from each hit, so average the two outcomes
+            // rather than the hit values.
+            (1.0 - chance) * normal + chance * self.damage_from(hit * self.crit_scale, enemy)
+        } else {
+            normal
+        }
+    }
+
+    /// Damage dealt to `enemy` by a hit worth `hit` before DEF and RES.
+    fn damage_from(&self, hit: f64, enemy: &Enemy) -> f64 {
         let floor = hit * MIN_DAMAGE_RATIO;
         let dealt = match self.damage_type {
             DamageType::Physical => (hit - self.effective_def(enemy)).max(floor),
@@ -212,6 +231,18 @@ mod tests {
         let e = Enemy { def: 5000.0, res: 0.0 };
         let p = AttackProfile { base_atk: 1000.0, damage_mult: 1.3, ..Default::default() };
         assert!(close(p.hit_damage(&e), 65.0));
+    }
+
+    #[test]
+    fn crits_average_the_damage_of_both_outcomes() {
+        let e = Enemy { def: 500.0, res: 0.0 };
+        let p = AttackProfile { base_atk: 1000.0, crit_chance: 0.2, crit_scale: 1.6, ..Default::default() };
+        // 80% of hits deal 1000 - 500, 20% deal 1600 - 500.
+        assert!(close(p.hit_damage(&e), 0.8 * 500.0 + 0.2 * 1100.0));
+        // Against high DEF, normal hits fall to the 5% floor (50) while crits
+        // still deal 400. Averaging ATK first (1120, also floored) would give 56.
+        let armored = Enemy { def: 1200.0, res: 0.0 };
+        assert!(close(p.hit_damage(&armored), 0.8 * 50.0 + 0.2 * 400.0));
     }
 
     #[test]

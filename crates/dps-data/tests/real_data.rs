@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 
 use dps_core::Enemy;
-use dps_data::{convert, BuildChoice, GameData, SkillKind, Tables};
+use dps_data::{convert, BuildChoice, GameData, SkillKind, Tables, TalentWhen};
 
 fn real_data() -> GameData {
     let dir = std::env::var_os("AKDATA_DIR")
@@ -28,9 +28,14 @@ fn every_operator_converts_and_builds() {
     assert!(data.operators.len() > 300, "only {} operators", data.operators.len());
     for op in &data.operators {
         assert!(!op.phases.is_empty(), "{} has no phases", op.name);
-        let setup = op.setup(&BuildChoice::maxed(op)).unwrap_or_else(|e| panic!("{}: {e}", op.name));
-        let dps = setup.normal_dps(&Enemy::default());
-        assert!(dps.is_finite() && dps >= 0.0, "{}: DPS {dps}", op.name);
+        // With every situational talent on, too.
+        let all_on = BuildChoice { talents_on: (0..op.talents.len()).collect(), ..BuildChoice::maxed(op) };
+        for c in [BuildChoice::maxed(op), all_on] {
+            let setup = op.setup(&c).unwrap_or_else(|e| panic!("{}: {e}", op.name));
+            for dps in [setup.normal_dps(&Enemy::default()), setup.skill_dps(&Enemy::default())] {
+                assert!(dps.is_finite() && dps >= 0.0, "{}: DPS {dps}", op.name);
+            }
+        }
     }
     for kind in [SkillKind::Timed, SkillKind::Ammo, SkillKind::Proc, SkillKind::Burst, SkillKind::Passive] {
         assert!(
@@ -50,13 +55,70 @@ fn exusiai_matches_known_numbers() {
     assert_eq!(ex.stats(&BuildChoice { trust_pct: 0.0, ..c.clone() }).unwrap().atk, 540.0);
     assert_eq!(ex.stats(&c).unwrap().atk, 630.0);
 
-    // S3 M3: 110% ATK, 5 shots, attack interval 1.0 - 0.11 s.
+    // Talents at E2, potential 1: Fast Cartridge ASPD +12, Angel's Blessings ATK +6%.
+    let talents: Vec<_> = ex.unlocked_talents(&c).map(|(_, t)| t).collect();
+    assert_eq!(talents.len(), 2);
+    assert!(talents.iter().all(|t| t.when == TalentWhen::Always && t.unhandled.is_empty()));
+    assert_eq!(talents[0].effects.aspd, 12.0);
+    assert_eq!(talents[1].effects.atk_pct, 0.06);
+
+    // S3 M3: 110% ATK, 5 shots, attack interval 1.0 - 0.11 s, sped up by ASPD 112.
     let (skill, level) = ex.chosen_skill(&c).unwrap().unwrap();
     assert_eq!(skill.name, "Overloading Mode");
     assert_eq!(level.kind, SkillKind::Timed);
     assert!(level.is_exact());
     let dps = ex.setup(&c).unwrap().skill_dps(&Enemy::default());
-    assert!((dps - 630.0 * 1.1 * 5.0 / 0.89).abs() < 1e-6, "S3 DPS {dps}");
+    let expected = 630.0 * 1.06 * 1.1 * 5.0 / (0.89 / 1.12);
+    assert!((dps - expected).abs() < 1e-6, "S3 DPS {dps}, expected {expected}");
+
+    // Without talents (E0 has none unlocked) the numbers are the plain stats.
+    let e0 = BuildChoice { elite: 0, level: 1, skill: Some(0), skill_level: 1, ..c.clone() };
+    assert_eq!(ex.unlocked_talents(&e0).count(), 0);
+}
+
+#[test]
+#[ignore = "needs downloaded game data"]
+fn talents_are_read_by_kind() {
+    let data = real_data();
+    let talent = |op: &str, name: &str| {
+        let op = data.search(op)[0];
+        let t = op.talents.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("{} has no {name}", op.name));
+        t.upgrades.last().unwrap().clone()
+    };
+
+    // A critical hit: 20% chance to deal 160%.
+    let kroos = talent("Kroos", "Targeting - Primary");
+    assert_eq!((kroos.when, kroos.effects.crit_chance, kroos.effects.crit_scale), (TalentWhen::Always, 0.2, 1.6));
+    // Buffs every Caster, Eyjafjalla included.
+    assert_eq!(talent("Eyjafjalla", "Pyrobreath").when, TalentWhen::Always);
+    assert_eq!(talent("Fiammetta", "Herald of Revelations").when, TalentWhen::OutsideSkill);
+    assert_eq!(talent("Kafka", "Misdirection").when, TalentWhen::DuringSkill);
+    let absinthe = talent("Absinthe", "Enforcer");
+    assert_eq!((absinthe.when, absinthe.effects.damage_mult), (TalentWhen::Situational, 1.3));
+    assert_eq!(talent("Raidian", "Do Your Best~").when, TalentWhen::OthersOnly);
+    // A separate hit isn't counted as a multiplier, only flagged.
+    let kirin = talent("Kirin R Yato", "Kirin Bolts");
+    assert!(kirin.effects.is_none() && !kirin.unhandled.is_empty());
+    // Flat ATK per stack: ATK +30, up to 10 stacks.
+    assert_eq!(talent("Ulpianus", "Nourish the Blood").effects.atk_flat, 300.0);
+    // DP, healing and dodge talents are left out.
+    assert!(data.search("Fang")[0].talents.is_empty());
+    assert!(data.search("Durin")[0].talents.is_empty());
+}
+
+#[test]
+#[ignore = "needs downloaded game data"]
+fn situational_talents_only_count_when_turned_on() {
+    let data = real_data();
+    let absinthe = data.search("Absinthe")[0];
+    let index = absinthe.talents.iter().position(|t| t.name == "Enforcer").unwrap();
+    let off = BuildChoice::maxed(absinthe);
+    let on = BuildChoice { talents_on: vec![index], ..off.clone() };
+    let (_, enforcer) = absinthe.unlocked_talents(&off).find(|(i, _)| *i == index).unwrap();
+    assert!(enforcer.effects.damage_mult > 1.0);
+    let enemy = Enemy::default();
+    let (off, on) = (absinthe.setup(&off).unwrap(), absinthe.setup(&on).unwrap());
+    assert!((on.normal_dps(&enemy) / off.normal_dps(&enemy) - enforcer.effects.damage_mult).abs() < 1e-9);
 }
 
 #[test]

@@ -15,11 +15,11 @@ or a phone mirrored to the PC).
 
 ```
  game tables ─▶ akdata export ─▶ operators.json ─┐
- (excel/*.json)  (dps-data)       (bundle, ~4 MB) │ OperatorData + player's BuildChoice
+ (excel/*.json)  (dps-data)     (bundle, ~5.5 MB) │ OperatorData + player's BuildChoice
                                                   ▼
                 ┌──────────── dps-core (Rust, shared) ────────────┐
- screen frames ─▶ recognizer ─▶ BattleEvent ─▶ Battle tracker ───▶ BattleSnapshot ─▶ overlay
-                │  (todo)                      + damage engine     (JSON)          │
+ screen frames ─▶ screen reader ─▶ BattleEvent ─▶ Battle tracker ─▶ BattleSnapshot ─▶ overlay
+                │  (dps-vision)                   + damage engine   (JSON)          │
                 └──────────────────────────────────────────────────┘
    Android (Tauri 2 + Kotlin plugin)                           PC (Tauri 2)
    MediaProjection capture                                     Windows Graphics Capture of the
@@ -35,6 +35,7 @@ a fix there reaches both.
 |---|---|
 | `crates/dps-core` | Damage formulas, stat math, and the live battle tracker |
 | `crates/dps-data` | Reads the game tables, converts them to a compact bundle, and turns an operator plus build into a tracker setup |
+| `crates/dps-vision` | The screen reader: turns captured frames into tracker events. It reads the game clock (speed, slow motion, pause) and sees operators placed, leaving the field and using their skills |
 | `crates/akdata` | Command-line tool: download tables and avatars, export the bundle, print an operator's DPS |
 | `apps/live-dps` | The Tauri 2 app for Android and PC: squad, operator builds and DPS (the live overlay comes next) |
 
@@ -42,14 +43,17 @@ a fix there reaches both.
 
 | Part | State |
 |---|---|
-| Damage engine: physical, arts and true damage, the 5% floor, DEF/RES ignore, ASPD, hits and targets | ✅ |
+| Damage engine: physical, arts and true damage, the 5% floor, DEF/RES ignore, ASPD, hits and targets, critical hits | ✅ |
 | Stats: level interpolation, trust (capped at 100%), potential, module | ✅ |
 | Live tracker: deploy, retreat, skill on/off, 2x speed, pause, next-attack skills, instant skills | ✅ |
-| Game data import: operators, stats, potentials, trust, skills (all levels), module stats | ✅ |
+| Game data import: operators, stats, potentials, trust, skills (all levels), talents, module stats | ✅ |
+| Talents: applied when they count; situational ones switch on per build | ✅ |
 | Operator avatars from arknights.wiki.gg (base and Elite 2 art) | ✅ |
 | App for Android and PC: squad, builds, DPS per skill, wiki avatars (`apps/live-dps`) | ✅ test builds from GitHub Actions |
-| Screen recognizer (deploy bar, skill bars, speed and pause buttons) | ⏳ needs a screen recording from the real game |
-| Live overlay (floating panel on Android, docked panel on PC) | ⏳ needs the recognizer |
+| Screen reader, game clock: 1x/2x, slow motion while an operator is selected, pause, battle on screen | ✅ checked on 4 recordings |
+| Screen reader, operators: placed and leaving the field, from the deploy bar | ✅ checked on 3 recordings |
+| Screen reader, skills starting and ending, from the bars under each operator | ✅ checked on 2 recordings |
+| Live overlay (floating panel on Android, docked panel on PC) | ⏳ next: feed the screen reader from live capture |
 
 ## Phone app
 
@@ -64,6 +68,9 @@ Studio is needed. The APK goes to the **android-latest** pre-release.
 3. On first launch the app downloads the game data (about 2.5 MB) from
    ArknightsAssets/ArknightsGamedata. Avatars come from arknights.wiki.gg as
    operators are shown. Neither is packed into the APK.
+
+When an update reads more from the game data (talents did), the app asks to
+download it again on start. The squad is kept.
 
 The APK is for 64-bit ARM phones (almost every phone from the last several
 years). It's signed with the development key in
@@ -89,15 +96,23 @@ Build    E2 Lv90, potential 1, trust 100%, no module
 Stats    HP 1673  ATK 630  DEF 161  RES 0  interval 1.00s  ASPD 100
 Enemy    DEF 300  RES 0
 
-Normal attack          330 DPS   (330 per hit, every 1.00s)
- S1 Charging Mode              632 DPS averaged into normal attacks   [next-attack M3, 4 SP per attack, auto]
- S2 Shooting Mode             1950 DPS while active (15s)   [timed M3, 35 SP per second]
->S3 Overloading Mode          2208 DPS while active (15s)   [timed M3, 30 SP per second, auto]
+Normal attack          412 DPS   (368 per hit, every 0.89s)
+ S1 Charging Mode              779 DPS averaged into normal attacks   [next-attack M3, 4 SP per attack, auto]
+ S2 Shooting Mode             2396 DPS while active (15s)   [timed M3, 35 SP per second]
+>S3 Overloading Mode          2734 DPS while active (15s)   [timed M3, 30 SP per second, auto]
+
+Talents
+  1 Fast Cartridge           always on
+      ASPD +12
+  2 Angel's Blessings        always on
+      ATK +6%; Max HP +10%; The same buff is given to a random ally when
+      Exusiai is deployed
 ```
 
 `show` takes `--elite`, `--level`, `--potential`, `--trust`, `--skill`,
-`--skill-level` (1-10 or M1-M3), `--module 1:3`, `--targets`, `--def` and
-`--res`. Run `akdata --help` for details. Servers: `en`, `cn`, `jp`, `kr`, `tw`.
+`--skill-level` (1-10 or M1-M3), `--module 1:3`, `--targets`, `--talents 1,2`
+(situational talents to count), `--def` and `--res`. Run `akdata --help` for
+details. Servers: `en`, `cn`, `jp`, `kr`, `tw`.
 
 `images` looks up each operator's avatar on the wiki by English name
 (`Exusiai icon.png`, `Exusiai Elite 2 icon.png`) and saves them by operator
@@ -112,6 +127,7 @@ Tests:
 ```bash
 cargo test --workspace                        # unit tests + synthetic fixture tables
 cargo test -p dps-data -- --ignored           # checks against the real tables in data/en
+cargo test -p dps-vision --release -- --ignored   # screen reader on the recordings in data/footage (and avatars in data/images)
 cargo run -p dps-core --example simulate      # scripted battle through the live tracker
 ```
 
@@ -120,10 +136,12 @@ cargo run -p dps-core --example simulate      # scripted battle through the live
 Each skill level's parameters are read generically. Every parameter falls
 into one of three groups:
 
-- **Applied:** ATK +%, ATK multiplier, ASPD, attack interval, hits per
-  attack, max targets, DEF/RES ignore.
+- **Applied:** ATK +% and flat ATK, ATK multiplier, damage multiplier,
+  ASPD, attack interval, hits per attack, max targets, DEF/RES ignore,
+  critical hits.
 - **Ignored:** effects that don't change the operator's own damage (healing,
-  block, DP, stun, slow, range, ...).
+  block, DP, stun, slow, range, ...). The skill's text helps here: a number
+  it shows as a charge count, dodge chance or DP gain isn't damage.
 - **Unhandled:** anything else. It's listed on the skill, and the skill's
   numbers are marked approximate (`~` in `akdata show`).
 
@@ -137,8 +155,176 @@ The skill's type decides how the tracker uses it:
 | Passive | Utage S2 | Effect applied while marked active; approximate |
 | Utility | heals, DP gain | No change |
 
-With the current EN data, 404 of 920 skills (44%) are fully modeled. The
+With the current EN data, 453 of 920 skills (49%) are fully modeled. The
 rest are flagged as approximate and are candidates for per-operator overrides.
+
+## How talents are read
+
+A talent has versions that unlock with promotion, level and potential. As in
+the game, the last version a build has unlocked is the one that counts.
+Talents that only heal, defend or give DP are left out.
+
+Effects are read the same way as skill parameters. The talent's text then
+decides when it counts:
+
+| When | Example | Counted |
+|---|---|---|
+| Always | Exusiai: ASPD +12 | In every number |
+| During skills | Kirin R Yato: ATK +13% while the skill is active | Only in skill numbers |
+| Outside skills | Fiammetta: ASPD +27 while no skill is active | Only in normal attacks |
+| Situational | Absinthe: +24% damage to enemies below 40% HP | Only when switched on |
+| Teammates only | Raidian: buffs summons | Never (team buffs come later) |
+
+Situational talents depend on the fight: the enemy's type or HP, blocking,
+kills, time on the field. They're off until switched on: in the app with the
+switch on the talent, in `akdata show` with `--talents`. A talent that deals
+a separate hit (an explosion, extra Arts damage) or works by chance in a way
+that can't be averaged is flagged approximate, like a skill.
+
+With the current EN data, 307 talents change damage: 107 always on, 12 only
+during or outside skills, 170 situational and 18 for teammates only. 189 are
+fully modeled.
+
+## How the screen is read
+
+`dps-vision` works only from pixels, the same way on a phone and a PC. It
+reads the game clock from the two buttons in the top-right corner, the
+deploy bar along the bottom to see operators placed and leaving the field,
+and the bars under each operator to see their skills.
+
+### Game clock
+
+| On screen | Meaning | Game speed |
+|---|---|---|
+| "1X" or "2X" over the arrows, pause bars | Normal play | 1 or 2 |
+| Arrows without "1X"/"2X" (the screen may dim) | An operator is selected or being placed | 0.2 |
+| A play triangle where the pause bars were | Paused | 0 |
+| No buttons | Menus, loading, results | 0 |
+
+The pause icon is the anchor. Its size gives the scale of the whole HUD and
+everything else is measured from it, so the reader works on any screen
+shape and resolution, and with the black bars a recording adds. Each change
+has to show on two frames in a row before it counts, so one odd frame while
+a button fades doesn't flip it.
+
+The slow motion while selecting was measured, not guessed: the DP bar under
+the DP counter fills once per game second, and while an operator is selected
+it moves at 0.2 of its 1x speed, whether the game was at 1x or 2x.
+
+### Operators
+
+The deploy bar shows a card for each operator, summon or device that can be
+placed. Every card has two small boxes along its top edge: the class icon on
+a light box and the DP cost on a dark one. Where the light box meets the dark
+one is the same spot on every card, and the cards are packed against the
+right edge of the screen, so those spots give the place and size of each
+card.
+
+Each card is compared with the squad's avatars from the wiki, scaled to the
+card. On the recordings a card scores 0.93-0.97 against its own avatar and at
+most about 0.72 against any of the 800 others, so the reader knows whose card
+it is.
+
+While an operator waits to be redeployed its card is red, with a ring and a
+countdown over it. The avatar still shows through faintly, and that's enough
+to recognise it the same way: 0.94-0.96 against its own avatar on the
+recordings, and no clear match for cards of units outside the squad, such as
+summons and devices cooling down.
+
+So on every reading each squad member's card is ready, cooling down, or not
+in the bar, and the events follow from how that changes, whatever went
+unseen in between:
+
+| The member's card was | And now is | Event |
+|---|---|---|
+| Ready | Gone (the cards left of it slide right) | Deployed |
+| Ready | Cooling down | Deployed, then Retreated: placed and already off the field |
+| Gone | Cooling down, or ready | Retreated |
+| Cooling down | Gone | Deployed: placed again the moment it could be |
+| Cooling down | Ready | None |
+
+A change has to last 3 readings before it counts, or 15 if several cards go
+at once (that's more often something passing over the bar). Readings are
+skipped while the screen is dimmed for placing an operator, while a card in
+the middle of the bar can't be seen, and while a card the reader doesn't
+know is still changing: when two cards swap places under a swirling effect,
+for example. A card that can't be recognised for a moment, but still shows
+the member's class icon in the member's place, still counts as that member,
+unless it's a card that was elsewhere in the bar and slid in.
+
+Cards are found by their two boxes, so a mouse pointer over the boxes of the
+leftmost card would make it seem to have left the bar, as it does when its
+operator is placed. It's kept as long as the place it was in still looks
+the same.
+
+### Skills
+
+Every operator on the field has two small bars under it: health, in light
+blue, and right below it the skill bar. The skill bar is yellow-green while
+it fills up and orange while the skill runs, when it drains instead. Both
+bars are the same size wherever the operator stands (112 pixels wide on a
+1920x1080 screen), and enemy health bars are red or orange with nothing blue
+above them, so they aren't picked up.
+
+| What the skill bar does | Event |
+|---|---|
+| Turns orange | SkillStarted |
+| Goes back to green, or empty | SkillEnded |
+| Drops from full to empty with no orange in between | SkillStarted, then SkillEnded: a skill that's over at once |
+
+Whose bars they are comes from timing. An operator's bars show up when it's
+placed: after its card was last seen in the deploy bar, and before the
+deploy bar reports the card gone. So the operator gets the first full bars
+to appear since its card was last seen. Placing an operator by hand dims
+the screen, and its bars show as soon as the screen is back to normal. That
+narrows it down further: bars that turn up later in play, or after the
+screen was dimmed again for the next operator, aren't taken. Operators
+don't move, so from then on the bars at that spot are theirs until they
+leave the field. An operator whose card is back in the bar isn't on the
+field, so bars standing where its own were belong to whoever was placed
+there next: they're followed apart, and take the spot over once the first
+operator is reported gone.
+
+Some scenery looks like a health bar. The blue box around a tile to defend
+has edges of the same colour and thickness, and it lights up right after
+the screen comes back, just like a new operator's bars. So every spot where
+a bar was ever seen is remembered for the whole battle, and what was there
+before is never taken for a new operator.
+
+A change in a skill bar has to show on two readings. Readings where
+something covers the skill bar are left out, so an effect passing over it
+doesn't end the skill.
+
+### Checking it
+
+The DP bar checks the clock. The reader's events drive the live tracker
+over four stage clears from YouTube (16:9, 16:10, and a phone recording
+letterboxed into 16:9, one of them on the Japanese server), and the
+tracker's game time is compared with the DP bar over the same frames. Read
+at 30 frames a second, they agree within 2% over each clip. The bar stops
+once DP reaches its cap of 99, so the comparison only covers the time
+before that.
+
+For operators, three of the clips are checked event by event: when each
+operator is placed, when they leave, and when their skills start and end,
+against what the video shows. One shows an operator's card swapping places
+with another under an effect, and one has subtitles burned in over the
+deploy bar and a mouse pointer passing over the cards. Skills are used in
+two of them, six times in all; in the third the recognised operators have
+no skills, and none may be reported. The events are also fed to the live
+tracker, which refuses a skill for an operator that isn't on the field.
+
+The recordings aren't in the repository (they belong to the people who made
+them). Their YouTube ids are listed in `crates/dps-vision/tests/footage.rs`,
+which expects them in `data/footage/<id>/video.mp4`; those tests are ignored
+by default and need ffmpeg, and the operator checks also need the avatars in
+`data/images`. To watch the reader on any recording:
+
+```bash
+cargo run --release -p dps-vision --example scan -- <video> [fps]    # one line per change
+cargo run --release -p dps-vision --example clock -- <video> [fps]   # game time vs the DP bar
+cargo run --release -p dps-vision --example operators -- <video> <fps> <start> <length> <operator id>...   # the deploy bar, and operators' events
+```
 
 ## Platform notes
 
@@ -168,9 +354,30 @@ in-game overlay isn't possible there.
 
 ## Known limits
 
-- Talents, trait effects (e.g. a caster's splash damage) and module
-  trait/talent upgrades aren't applied yet; only module stats are.
+- Trait effects (e.g. a caster's splash damage) and module trait/talent
+  upgrades aren't applied yet; only module stats are.
+- When a talent counts is read from its English text, so an unusual wording
+  can put a talent in the wrong group.
 - Team buffs from other operators aren't applied yet.
+- The screen reader isn't fed from live capture yet, only from recordings,
+  so the overlay can't run yet.
+- A card showing a skin is only recognised if that skin's avatar was added.
+  The app has base and Elite 2 art so far.
+- Skills are followed for operators the reader saw being placed. If it
+  starts in the middle of a battle, those already on the field are left out.
+- An operator whose bars are hidden when it lands is waited for, for about
+  three seconds of play. If they haven't shown by then, or the screen is
+  dimmed again first, its skills aren't reported. Operators placed while the
+  game is paused are reported together and can get each other's bars.
+- Auto-deploy hasn't been checked on a recording: the reader has only seen
+  stages played by hand. Operators placed with no dimming are matched to
+  the first new bars since their card was last seen.
+- Operators are read about ten times a second; the reader's waiting times
+  are counted in readings.
+- Something covering the deploy bar for a while (on recordings, burned-in
+  subtitles) can hold events back by a second or two. Over a cooldown card
+  it can look like the operator was placed again, until the card shows
+  again.
 - The tracker assumes a deployed operator is always attacking. It can't see
   idle time between waves, so totals run high on stages with gaps.
 - DPS is calculated against one chosen enemy (DEF/RES), not whichever enemy

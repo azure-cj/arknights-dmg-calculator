@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use dps_data::{convert, load_bundle, table_url, GameData, Tables, TABLES};
+use dps_data::{convert, load_bundle, table_url, GameData, Tables, FORMAT, TABLES};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
@@ -24,13 +24,23 @@ fn bundle_path(dir: &Path) -> PathBuf {
     dir.join(SERVER).join(BUNDLE)
 }
 
-/// The bundle from an earlier download, if there is one.
-pub fn load(dir: &Path) -> Option<GameData> {
+/// What an earlier download left on the device.
+pub enum Saved {
+    Missing,
+    /// Saved by an older version of the app, which read less from the game
+    /// (talents, for one), or unreadable. It has to be downloaded again.
+    Outdated,
+    Ready(GameData),
+}
+
+pub fn load(dir: &Path) -> Saved {
     let path = bundle_path(dir);
-    if path.exists() {
-        load_bundle(&path).ok()
-    } else {
-        None
+    if !path.exists() {
+        return Saved::Missing;
+    }
+    match load_bundle(&path) {
+        Ok(data) if data.format >= FORMAT => Saved::Ready(data),
+        _ => Saved::Outdated,
     }
 }
 

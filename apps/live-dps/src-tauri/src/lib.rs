@@ -26,6 +26,8 @@ struct AppState {
     /// The app's private data folder on the device.
     dir: PathBuf,
     data: Mutex<Option<GameData>>,
+    /// The data on the device at start-up was from an older app version.
+    outdated: bool,
 }
 
 impl AppState {
@@ -46,6 +48,8 @@ impl AppState {
 #[derive(Serialize)]
 struct Status {
     ready: bool,
+    /// Not ready because the data on the device needs downloading again.
+    outdated: bool,
     server: String,
     operators: usize,
 }
@@ -55,7 +59,7 @@ fn status_of(state: &AppState) -> Status {
         Ok(data) => (data.is_some(), data.as_ref().map_or(0, |d| d.operators.len())),
         Err(_) => (false, 0),
     };
-    Status { ready, server: data::SERVER.into(), operators }
+    Status { ready, outdated: state.outdated && !ready, server: data::SERVER.into(), operators }
 }
 
 /// Whether the game data is on the device yet.
@@ -90,6 +94,7 @@ fn search(state: State<'_, AppState>, query: String) -> Result<Vec<OpSummary>, S
 }
 
 /// What can be chosen for an operator: elites, levels, skills, modules.
+/// Talents come with each [`Report`], since what's unlocked depends on the build.
 #[tauri::command]
 fn operator(state: State<'_, AppState>, id: String) -> Result<OpDetail, String> {
     state.with_op(&id, |op| Ok(report::detail(op)))
@@ -101,7 +106,7 @@ fn default_build(state: State<'_, AppState>, id: String) -> Result<BuildChoice, 
     state.with_op(&id, |op| Ok(BuildChoice::maxed(op)))
 }
 
-/// Stats, normal attack DPS and every skill's numbers for one build.
+/// Stats, normal attack DPS, every skill's numbers and the talents for one build.
 #[tauri::command]
 fn compute(state: State<'_, AppState>, id: String, build: BuildChoice, enemy: Enemy) -> Result<Report, String> {
     state.with_op(&id, |op| report::compute(op, &build, &enemy))
@@ -126,8 +131,12 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
-            let data = data::load(&dir);
-            app.manage(AppState { dir, data: Mutex::new(data) });
+            let (data, outdated) = match data::load(&dir) {
+                data::Saved::Ready(data) => (Some(data), false),
+                data::Saved::Outdated => (None, true),
+                data::Saved::Missing => (None, false),
+            };
+            app.manage(AppState { dir, data: Mutex::new(data), outdated });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

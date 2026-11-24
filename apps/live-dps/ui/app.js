@@ -163,14 +163,17 @@ window.addEventListener('popstate', () => {
 
 // ------------------------------------------------------------------ first run
 
-function showFirstRun() {
+function showFirstRun(status = {}) {
+  const intro = status.outdated
+    ? "This version of the app reads more from the game data, like talents, so it needs a fresh copy. It's about 2.5 MB. Your squad stays as it is."
+    : "First, the app downloads the game data: every operator, skill and module from the English server. It's about 2.5 MB and stays on this phone.";
   $('#app').innerHTML = `
     <section class="onboard">
       <div class="logo" aria-hidden="true"><i></i><i></i><i></i></div>
       <h1>Live DPS</h1>
-      <p>First, the app downloads the game data: every operator, skill and module from the English server. It's about 2.5 MB and stays on this phone.</p>
+      <p>${intro}</p>
       <p class="faint small">Operator pictures come from arknights.wiki.gg the first time each operator is shown.</p>
-      <button class="btn primary" id="get-data" type="button">Download game data</button>
+      <button class="btn primary" id="get-data" type="button">${status.outdated ? 'Update game data' : 'Download game data'}</button>
       <div class="progress" id="progress" hidden>
         <div class="bar"><span></span></div>
         <p class="faint small" id="progress-label"></p>
@@ -234,7 +237,7 @@ function showHome() {
         <label class="lbl">RES<input class="field num" id="res" type="number" inputmode="numeric" min="0" max="100" value="${esc(e.res)}"></label>
         <label class="lbl">Targets hit<input class="field num" id="targets" type="number" inputmode="numeric" min="1" value="${esc(e.targets)}"></label>
       </div>
-      <p class="faint small">Not included yet: talents, traits and team buffs.</p>
+      <p class="faint small">Talents that depend on the fight count only when you switch them on in an operator's build. Not included yet: traits, module effects beyond stats, and buffs from teammates.</p>
     </section>`;
   for (const key of ['def', 'res', 'targets']) {
     $(`#${key}`).addEventListener('change', (event) => {
@@ -442,7 +445,9 @@ function buildSheet(op, b, report, error) {
       chosen && chosen.value != null
         ? ` · S${b.skill + 1} <span class="num accent">${chosen.approx ? '~' : ''}${num(chosen.value)}</span> <span class="faint small">${esc(chosen.unit)}</span>`
         : '';
-    const normal = op.deals_damage ? `Normal <span class="num">${num(report.normal_dps)}</span> DPS` : 'Heals or supports: not counted in damage';
+    const normal = op.deals_damage
+      ? `Normal <span class="num">${report.normal_approx ? '~' : ''}${num(report.normal_dps)}</span> DPS`
+      : 'Heals or supports: not counted in damage';
     preview = `<div class="preview">
         <span class="faint small">vs DEF ${num(enemy.def)} · RES ${num(enemy.res)} · ATK ${num(report.stats.atk)} · attacks every ${report.stats.interval.toFixed(2)} s</span>
         <span>${normal}${op.deals_damage ? skillPart : ''}</span>
@@ -473,6 +478,7 @@ function buildSheet(op, b, report, error) {
     <div class="lbl" role="radiogroup" aria-label="Skill">Skill<div class="skills">${skills}</div></div>
     ${levelCap ? `<div class="lbl" role="group" aria-label="Skill level">Skill level<div class="chips">${skillLevels}</div></div>` : ''}
     ${modules}
+    ${report && op.deals_damage ? talentList(report.talents, b) : ''}
     ${error ? `<p class="error">${esc(error)}</p>` : ''}
     ${preview}
     <div class="actions">
@@ -496,6 +502,45 @@ function skillCard(skill, i, b, report) {
       <span class="grow"><span class="name">${esc(skill.name)}</span><span class="sub">${esc(sub)}</span></span>
       <span class="value">${value}</span>
     </button>`;
+}
+
+const TALENT_STATUS = {
+  always: 'Always on',
+  skill: 'During skills',
+  'no-skill': 'Outside skills',
+  others: 'Buffs teammates only',
+};
+
+// Talents that depend on the fight (the enemy, HP, positions...) are switches;
+// the rest show when they count.
+function talentList(talents, b) {
+  if (!talents.length) return '';
+  const on = b.talents_on || [];
+  const cards = talents.map((t) => talentCard(t, on.includes(t.index))).join('');
+  const switches = talents.some((t) => t.when === 'situational' && t.modeled !== 'none');
+  return `<div class="lbl" role="group" aria-label="Talents">Talents
+      <div class="talents">${cards}</div>
+      ${switches ? '<span class="faint small">Switch on the ones that apply in your stage.</span>' : ''}
+    </div>`;
+}
+
+function talentCard(t, on) {
+  const text = `<span class="sub">${esc(t.description)}</span>`;
+  const relevant = t.when !== 'locked' && t.when !== 'others';
+  const note = t.modeled === 'partial' && relevant ? `<span class="note">Part of this isn't counted yet.</span>` : '';
+  if (t.when === 'situational' && t.modeled !== 'none') {
+    return `<button class="talent" type="button" role="switch" aria-checked="${on}" data-talent="${t.index}">
+        <span class="talent-head"><span class="name">${esc(t.name)}</span><span class="switch" aria-hidden="true"></span></span>
+        ${text}${note}
+      </button>`;
+  }
+  let status = TALENT_STATUS[t.when] || '';
+  if (t.when === 'locked') status = `Unlocks at ${t.unlock}`;
+  else if (t.modeled === 'none' && t.when !== 'others') status = 'Not counted yet';
+  return `<div class="talent${t.counted ? '' : ' off'}">
+      <span class="talent-head"><span class="name">${esc(t.name)}</span><span class="status">${esc(status)}</span></span>
+      ${text}${note}
+    </div>`;
 }
 
 function wireBuild(box, op) {
@@ -527,6 +572,15 @@ function wireBuild(box, op) {
     });
   }
   for (const node of $$('[data-module-level]', box)) node.onclick = update(() => (b.module.level = Number(node.dataset.moduleLevel)));
+  for (const node of $$('[data-talent]', box)) {
+    node.onclick = update(() => {
+      const index = Number(node.dataset.talent);
+      const on = new Set(b.talents_on || []);
+      if (on.has(index)) on.delete(index);
+      else on.add(index);
+      b.talents_on = [...on].sort((x, y) => x - y);
+    });
+  }
   $('#level', box).onchange = update(() => {
     b.level = clampInt($('#level', box).value, 1, op.max_levels[b.elite]);
     dropLockedModule(op, b);
@@ -589,7 +643,7 @@ async function boot() {
   try {
     const status = await invoke('status');
     if (status.ready) showHome();
-    else showFirstRun();
+    else showFirstRun(status);
   } catch (err) {
     $('#app').innerHTML = `<p class="error">The app couldn't start: ${esc(err)}</p>`;
   }

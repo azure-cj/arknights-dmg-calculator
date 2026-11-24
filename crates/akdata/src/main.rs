@@ -10,7 +10,7 @@ use dps_core::Enemy;
 use dps_data::images::{self, TITLES_PER_QUERY};
 use dps_data::{
     convert, load_bundle, table_url, BuildChoice, GameData, ImageIndex, ImageKind, ModuleChoice, OperatorData,
-    SkillKind, SkillLevel, SpRecovery, Tables, SERVERS, TABLES,
+    SkillKind, SkillLevel, SpRecovery, Tables, TalentUpgrade, TalentWhen, FORMAT, SERVERS, TABLES,
 };
 
 const BUNDLE: &str = "operators.json";
@@ -40,6 +40,8 @@ SHOW OPTIONS (default: fully upgraded, potential 1, 100% trust, last skill at ma
   --skill-level N    1-10, or M1/M2/M3
   --module N:L       module number and level, e.g. 1:3
   --targets N        enemies a multi-target skill hits (default 1)
+  --talents N,N      situational talents to count, by their number in the
+                     Talents list, or `all` (default: none)
   --def N  --res N   enemy DEF and RES (default 0)
 
 SERVERS: en, cn, jp, kr, tw";
@@ -179,6 +181,20 @@ fn export(server: &str, dir: &Path) -> Result<(), String> {
     );
     let kinds: Vec<String> = kinds.iter().map(|(k, n)| format!("{} {n}", kind_name(*k))).collect();
     println!("  skill kinds: {}", kinds.join(", "));
+
+    let talents: Vec<&TalentUpgrade> =
+        data.operators.iter().flat_map(|o| &o.talents).filter_map(|t| t.upgrades.last()).collect();
+    let count = |when: TalentWhen| talents.iter().filter(|t| t.when == when).count();
+    println!(
+        "  talents that change damage: {} ({} always on, {} only during or outside skills, {} situational, {} buff teammates only)",
+        talents.len(),
+        count(TalentWhen::Always),
+        count(TalentWhen::DuringSkill) + count(TalentWhen::OutsideSkill),
+        count(TalentWhen::Situational),
+        count(TalentWhen::OthersOnly)
+    );
+    let approx = talents.iter().filter(|t| !t.unhandled.is_empty()).count();
+    println!("  talents fully modeled: {} of {}; the rest are approximate", talents.len() - approx, talents.len());
     Ok(())
 }
 
@@ -284,10 +300,16 @@ fn download(url: &str, dest: &Path) -> Result<u64, String> {
 fn load_data(server: &str, dir: &Path) -> Result<GameData, String> {
     let bundle = dir.join(BUNDLE);
     if bundle.exists() {
-        load_bundle(&bundle).map_err(|e| e.to_string())
-    } else {
-        load_tables(server, dir)
+        match load_bundle(&bundle) {
+            Ok(data) if data.format >= FORMAT => return Ok(data),
+            // Exported by an older akdata, which read less from the tables.
+            _ => eprintln!(
+                "note: {} is out of date, so the tables are read instead; run `akdata export --server {server}` to update it",
+                bundle.display()
+            ),
+        }
     }
+    load_tables(server, dir)
 }
 
 fn show(server: &str, dir: &Path, mut args: Args) -> Result<(), String> {
@@ -353,6 +375,23 @@ fn build_choice(op: &OperatorData, args: &mut Args) -> Result<BuildChoice, Strin
     if let Some(t) = args.take_num("targets")? {
         c.targets = t;
     }
+    if let Some(v) = args.take("talents") {
+        c.talents_on = match v.as_str() {
+            "all" => (0..op.talents.len()).collect(),
+            "none" | "0" => Vec::new(),
+            list => list
+                .split(',')
+                .map(|n| {
+                    let n: usize = n.trim().parse().map_err(|_| format!("--talents: `{v}` should look like 1,2 or all"))?;
+                    n.checked_sub(1).filter(|i| *i < op.talents.len()).ok_or_else(|| match op.talents.len() {
+                        0 => format!("--talents: {} has no talents that change damage", op.name),
+                        1 => format!("--talents: {} has one talent that changes damage, number 1", op.name),
+                        count => format!("--talents: {}'s talents are numbered 1 to {count}", op.name),
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+        };
+    }
     Ok(c)
 }
 
@@ -414,6 +453,16 @@ fn print_operator(op: &OperatorData, c: &BuildChoice, enemy: &Enemy) -> Result<(
     );
     println!("Enemy    DEF {:.0}  RES {:.0}\n", enemy.def, enemy.res);
 
+    // Whether a talent counted outside skills (false) or during them (true)
+    // has effects that aren't modeled.
+    let talent_gap = |during_skill: bool| {
+        op.unlocked_talents(c).any(|(i, t)| {
+            let (outside, during) = t.when.counts(c.talents_on.contains(&i));
+            !t.unhandled.is_empty() && if during_skill { during } else { outside }
+        })
+    };
+    const TALENT_NOTE: &str = "a counted talent isn't fully modeled";
+
     let n = &setup.normal;
     println!(
         "Normal attack      {:>7.0} DPS   ({:.0} per hit, every {:.2}s)",
@@ -421,6 +470,9 @@ fn print_operator(op: &OperatorData, c: &BuildChoice, enemy: &Enemy) -> Result<(
         n.hit_damage(enemy),
         n.attack_interval()
     );
+    if talent_gap(false) {
+        println!("      ~ approximate: {TALENT_NOTE}");
+    }
 
     for (i, skill) in op.skills.iter().enumerate() {
         let marker = if c.skill == Some(i) { ">" } else { " " };
@@ -462,10 +514,44 @@ fn print_operator(op: &OperatorData, c: &BuildChoice, enemy: &Enemy) -> Result<(
             kind_name(l.kind),
             skill_level_name(level)
         );
+        let mut notes = Vec::new();
         if !l.unhandled.is_empty() {
-            println!("      ~ approximate: not modeled: {}", l.unhandled.join(", "));
+            notes.push(format!("not modeled: {}", l.unhandled.join(", ")));
         } else if l.kind == SkillKind::Passive {
-            println!("      ~ approximate: passive effects depend on conditions the data doesn't spell out");
+            notes.push("passive effects depend on conditions the data doesn't spell out".into());
+        }
+        // Next-attack skills are averaged into normal attacks.
+        if l.kind != SkillKind::Utility && talent_gap(l.kind != SkillKind::Proc) {
+            notes.push(TALENT_NOTE.into());
+        }
+        if !notes.is_empty() {
+            println!("      ~ approximate: {}", notes.join("; "));
+        }
+    }
+
+    if !op.talents.is_empty() {
+        println!("\nTalents");
+        for (i, talent) in op.talents.iter().enumerate() {
+            let unlocked = talent.upgrade_for(c.elite, c.level, c.potential);
+            let Some(shown) = unlocked.or(talent.upgrades.first()) else { continue };
+            let status = match unlocked.map(|u| u.when) {
+                None => format!("locked until {}", unlock_text(shown)),
+                Some(TalentWhen::OthersOnly) => "buffs teammates only, not counted".into(),
+                // Nothing in it is modeled, so turning it on would change nothing.
+                Some(_) if shown.effects.is_none() => "not counted yet".into(),
+                Some(TalentWhen::Always) => "always on".into(),
+                Some(TalentWhen::DuringSkill) => "during skills".into(),
+                Some(TalentWhen::OutsideSkill) => "outside skills".into(),
+                Some(TalentWhen::Situational) if c.talents_on.contains(&i) => "situational: on".into(),
+                Some(TalentWhen::Situational) => format!("situational: off (count it with --talents {})", i + 1),
+            };
+            println!(" {:>2} {:<24} {status}", i + 1, truncate(&talent.name, 24));
+            for line in wrap(&shown.description, 72) {
+                println!("      {line}");
+            }
+            if unlocked.is_some() && !shown.unhandled.is_empty() {
+                println!("      ~ approximate: not modeled: {}", shown.unhandled.join(", "));
+            }
         }
     }
 
@@ -474,8 +560,41 @@ fn print_operator(op: &OperatorData, c: &BuildChoice, enemy: &Enemy) -> Result<(
             op.modules.iter().enumerate().map(|(i, m)| format!("{}: {} {}", i + 1, m.type_name, m.name)).collect();
         println!("\nModules  {}", names.join("  |  "));
     }
-    println!("\nNot included yet: talents, trait effects, module trait/talent upgrades, team buffs.");
+    println!("\nNot included yet: trait effects, module trait/talent upgrades, team buffs.");
     Ok(())
+}
+
+/// What unlocks a talent version, e.g. "E1 Lv30" or "E2, potential 5".
+fn unlock_text(u: &TalentUpgrade) -> String {
+    let mut text = format!("E{}", u.unlock_elite);
+    if u.unlock_level > 1 {
+        text.push_str(&format!(" Lv{}", u.unlock_level));
+    }
+    if u.potential > 1 {
+        text.push_str(&format!(", potential {}", u.potential));
+    }
+    text
+}
+
+/// Splits `text` into lines of at most `width` characters, keeping its own line breaks.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 fn truncate(s: &str, max: usize) -> String {

@@ -2,7 +2,7 @@
 //! `akdata show` prints.
 
 use dps_core::{DamageType, Enemy};
-use dps_data::{BuildChoice, OperatorData, SkillKind, SkillLevel, SpRecovery};
+use dps_data::{BuildChoice, OperatorData, SkillKind, SkillLevel, SpRecovery, TalentUpgrade, TalentWhen};
 use serde::Serialize;
 
 /// One search result.
@@ -93,8 +93,13 @@ pub struct Report {
     pub stats: Stats,
     /// Plain normal attacks, without any skill.
     pub normal_dps: f64,
+    /// A talent counted in normal attacks isn't fully modeled, so
+    /// `normal_dps` is an estimate.
+    pub normal_approx: bool,
     /// One row per skill, in game order.
     pub skills: Vec<SkillRow>,
+    /// One row per talent that can change damage, in game order.
+    pub talents: Vec<TalentRow>,
     /// What the squad list shows for this build.
     pub headline: Headline,
 }
@@ -102,11 +107,13 @@ pub struct Report {
 #[derive(Serialize)]
 pub struct Stats {
     pub hp: f64,
+    /// ATK for normal attacks, with talents counted.
     pub atk: f64,
     pub def: f64,
     pub res: f64,
     /// Seconds between normal attacks, after attack speed.
     pub interval: f64,
+    /// Attack speed for normal attacks, with talents counted.
     pub aspd: f64,
 }
 
@@ -121,8 +128,29 @@ pub struct SkillRow {
     pub unit: String,
     /// Level, duration and SP, e.g. "M3 · 15 s · 30 SP · auto".
     pub detail: String,
-    /// Some of the skill's effects aren't modeled, so the number is an estimate.
+    /// Some of the skill's or a counted talent's effects aren't modeled, so
+    /// the number is an estimate.
     pub approx: bool,
+}
+
+#[derive(Serialize)]
+pub struct TalentRow {
+    /// Index into the operator's talents, used to turn situational ones on.
+    pub index: usize,
+    pub name: String,
+    /// The text of the version this build has, or of the first version while
+    /// the talent is locked.
+    pub description: String,
+    /// `always`, `skill` (only while a skill is active), `no-skill` (only
+    /// while none is), `situational` (counted only when turned on), `others`
+    /// (only buffs other operators) or `locked`.
+    pub when: &'static str,
+    /// Whether it changes the numbers shown for this build.
+    pub counted: bool,
+    /// `full`, `partial` (some effects aren't modeled) or `none`.
+    pub modeled: &'static str,
+    /// For locked talents, what unlocks them, e.g. "E1 Lv30".
+    pub unlock: String,
 }
 
 #[derive(Serialize)]
@@ -137,22 +165,98 @@ pub fn compute(op: &OperatorData, c: &BuildChoice, enemy: &Enemy) -> Result<Repo
     let stats = op.stats(c).map_err(|e| e.to_string())?;
     let setup = op.setup(c).map_err(|e| e.to_string())?;
     let normal_dps = setup.normal.dps(enemy);
-    let skills: Vec<SkillRow> =
-        op.skills.iter().enumerate().map(|(i, skill)| skill_row(op, c, enemy, i, &skill.name)).collect();
-    let headline = headline(op, c, normal_dps, &skills);
+    let gaps = talent_gaps(op, c);
+    let normal_approx = gaps.normal && op.deals_damage;
+    let skills: Vec<SkillRow> = (0..op.skills.len()).map(|i| skill_row(op, c, enemy, i, gaps)).collect();
+    let headline = headline(op, c, normal_dps, normal_approx, &skills);
     Ok(Report {
         stats: Stats {
             hp: stats.max_hp,
-            atk: stats.atk,
+            atk: setup.normal.final_atk(),
             def: stats.def,
             res: stats.res,
             interval: setup.normal.attack_interval(),
-            aspd: stats.attack_speed,
+            aspd: setup.normal.effective_aspd(),
         },
         normal_dps,
+        normal_approx,
         skills,
+        talents: talent_rows(op, c),
         headline,
     })
+}
+
+/// Which numbers a counted talent makes approximate, because some of its
+/// effects aren't modeled.
+#[derive(Clone, Copy, Default)]
+struct TalentGaps {
+    normal: bool,
+    skill: bool,
+}
+
+fn talent_gaps(op: &OperatorData, c: &BuildChoice) -> TalentGaps {
+    let mut gaps = TalentGaps::default();
+    for (i, talent) in op.unlocked_talents(c).filter(|(_, t)| !t.unhandled.is_empty()) {
+        let (outside_skill, during_skill) = talent.when.counts(c.talents_on.contains(&i));
+        gaps.normal |= outside_skill;
+        gaps.skill |= during_skill;
+    }
+    gaps
+}
+
+fn talent_rows(op: &OperatorData, c: &BuildChoice) -> Vec<TalentRow> {
+    op.talents
+        .iter()
+        .enumerate()
+        .filter_map(|(index, talent)| {
+            let unlocked = talent.upgrade_for(c.elite, c.level, c.potential);
+            let shown = unlocked.or(talent.upgrades.first())?;
+            let modeled = match (shown.unhandled.is_empty(), shown.effects.is_none()) {
+                (true, _) => "full",
+                (false, false) => "partial",
+                (false, true) => "none",
+            };
+            let (when, counted, unlock) = match unlocked {
+                None => ("locked", false, unlock_text(shown)),
+                Some(u) => {
+                    let (outside_skill, during_skill) = u.when.counts(c.talents_on.contains(&index));
+                    let counted = (outside_skill || during_skill) && modeled != "none" && op.deals_damage;
+                    (when_name(u.when), counted, String::new())
+                }
+            };
+            Some(TalentRow {
+                index,
+                name: talent.name.clone(),
+                description: shown.description.clone(),
+                when,
+                counted,
+                modeled,
+                unlock,
+            })
+        })
+        .collect()
+}
+
+fn when_name(when: TalentWhen) -> &'static str {
+    match when {
+        TalentWhen::Always => "always",
+        TalentWhen::DuringSkill => "skill",
+        TalentWhen::OutsideSkill => "no-skill",
+        TalentWhen::Situational => "situational",
+        TalentWhen::OthersOnly => "others",
+    }
+}
+
+/// e.g. "E1 Lv30" or "E2 · potential 5".
+fn unlock_text(u: &TalentUpgrade) -> String {
+    let mut text = format!("E{}", u.unlock_elite);
+    if u.unlock_level > 1 {
+        text.push_str(&format!(" Lv{}", u.unlock_level));
+    }
+    if u.potential > 1 {
+        text.push_str(&format!(" · potential {}", u.potential));
+    }
+    text
 }
 
 /// Highest skill level allowed at an elite: 4 at E0, 7 at E1, masteries at E2.
@@ -167,10 +271,16 @@ pub fn max_skill_level(elite: u8, levels: usize) -> u8 {
 
 /// One skill's numbers. The chosen skill uses the chosen level; the others use
 /// the same level where they can, so the rows compare like with like.
-fn skill_row(op: &OperatorData, c: &BuildChoice, enemy: &Enemy, index: usize, name: &str) -> SkillRow {
+fn skill_row(op: &OperatorData, c: &BuildChoice, enemy: &Enemy, index: usize, gaps: TalentGaps) -> SkillRow {
     let skill = &op.skills[index];
-    let mut row =
-        SkillRow { name: name.into(), kind: "locked", value: None, unit: String::new(), detail: String::new(), approx: false };
+    let mut row = SkillRow {
+        name: skill.name.clone(),
+        kind: "locked",
+        value: None,
+        unit: String::new(),
+        detail: String::new(),
+        approx: false,
+    };
     if c.elite < skill.unlock_elite {
         row.unit = format!("unlocks at E{}", skill.unlock_elite);
         return row;
@@ -190,7 +300,10 @@ fn skill_row(op: &OperatorData, c: &BuildChoice, enemy: &Enemy, index: usize, na
 
     row.kind = kind_name(l.kind);
     row.detail = describe(l, level);
-    row.approx = !l.unhandled.is_empty() || l.kind == SkillKind::Passive;
+    // Next-attack skills are averaged into normal attacks; the rest build on
+    // the during-skill numbers.
+    let talent_gap = if l.kind == SkillKind::Proc { gaps.normal } else { gaps.skill };
+    row.approx = !l.unhandled.is_empty() || l.kind == SkillKind::Passive || talent_gap;
     if !op.deals_damage {
         row.unit = "heals or supports, not counted".into();
         row.approx = false;
@@ -208,7 +321,7 @@ fn skill_row(op: &OperatorData, c: &BuildChoice, enemy: &Enemy, index: usize, na
     row
 }
 
-fn headline(op: &OperatorData, c: &BuildChoice, normal_dps: f64, skills: &[SkillRow]) -> Headline {
+fn headline(op: &OperatorData, c: &BuildChoice, normal_dps: f64, normal_approx: bool, skills: &[SkillRow]) -> Headline {
     if !op.deals_damage {
         let label = if op.profession == "MEDIC" { "Healer" } else { "No damage" };
         return Headline { value: None, label: label.into(), approx: false };
@@ -224,7 +337,7 @@ fn headline(op: &OperatorData, c: &BuildChoice, normal_dps: f64, skills: &[Skill
             return Headline { value: Some(value), label, approx: row.approx };
         }
     }
-    Headline { value: Some(normal_dps), label: "normal DPS".into(), approx: false }
+    Headline { value: Some(normal_dps), label: "normal DPS".into(), approx: normal_approx }
 }
 
 fn kind_name(kind: SkillKind) -> &'static str {
@@ -282,6 +395,22 @@ mod tests {
         assert_eq!(max_skill_level(1, 10), 7);
         assert_eq!(max_skill_level(2, 10), 10);
         assert_eq!(max_skill_level(2, 7), 7);
+    }
+
+    #[test]
+    fn talent_unlocks_read_simply() {
+        let upgrade = |unlock_elite, unlock_level, potential| TalentUpgrade {
+            unlock_elite,
+            unlock_level,
+            potential,
+            description: String::new(),
+            effects: Default::default(),
+            when: TalentWhen::Always,
+            unhandled: Vec::new(),
+        };
+        assert_eq!(unlock_text(&upgrade(2, 1, 1)), "E2");
+        assert_eq!(unlock_text(&upgrade(1, 30, 1)), "E1 Lv30");
+        assert_eq!(unlock_text(&upgrade(2, 1, 5)), "E2 · potential 5");
     }
 
     #[test]
