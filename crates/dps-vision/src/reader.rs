@@ -5,7 +5,7 @@ use dps_core::BattleEvent;
 use crate::cards::{self, Bar, Card};
 use crate::deploys::Deploys;
 use crate::field;
-use crate::frame::Frame;
+use crate::frame::{Frame, Rect};
 use crate::hud::{self, HudState, Layout};
 use crate::skills::{SkillChange, Skills};
 use crate::squad::Squad;
@@ -35,6 +35,9 @@ pub struct Reader {
     /// The HUD size as the cards last measured it: closer than the pause
     /// icon's, which can read a few percent small.
     scale: Option<f64>,
+    /// The frame's size and the game's place in it when the operators were
+    /// last read: a live window can be resized in the middle of a battle.
+    sized: Option<(usize, usize, Rect)>,
     /// Operators are read on every this many frames.
     every: u32,
     frames: u32,
@@ -51,6 +54,7 @@ impl Default for Reader {
             bar: None,
             cards_seen: Vec::new(),
             scale: None,
+            sized: None,
             every: 1,
             frames: 0,
         }
@@ -84,13 +88,20 @@ impl Reader {
     /// tracker first, then tick that time. Read at least 10 frames a second;
     /// 30 keeps the clock within about 2% of the game's.
     pub fn read(&mut self, frame: &Frame) -> Vec<BattleEvent> {
+        self.frames = self.frames.wrapping_add(1);
+        self.read_with(frame, self.frames.is_multiple_of(self.every))
+    }
+
+    /// Reads one frame like [`Reader::read`], reading the operators only if
+    /// `operators` is set: for callers that pace those readings by the clock
+    /// instead of by counting frames.
+    pub fn read_with(&mut self, frame: &Frame, operators: bool) -> Vec<BattleEvent> {
         let seen = hud::read(frame, &mut self.layout);
         let mut events = self.clock.update(seen);
         self.bar = None;
         if self.squad.is_empty() {
             return events;
         }
-        self.frames = self.frames.wrapping_add(1);
         // Read the bar and the field only while the battle runs normally:
         // selecting or placing an operator dims the screen and tilts the
         // view, and changes show once that's done.
@@ -98,7 +109,18 @@ impl Reader {
             self.skills.pause();
             return events;
         };
-        if self.frames.is_multiple_of(self.every) {
+        if operators {
+            // A frame of another size than the last: the window was resized.
+            // What is remembered by its place in the picture moves along,
+            // and the cards are looked at afresh.
+            let size = (frame.width(), frame.height());
+            let mut moved = Vec::new();
+            if let Some((_, _, game)) = self.sized.filter(|&(w, h, _)| (w, h) != size) {
+                moved = self.skills.moved(game, layout.game);
+                self.cards_seen.clear();
+                self.scale = None;
+            }
+            self.sized = Some((size.0, size.1, layout.game));
             let mut bar = cards::read_bar(frame, &layout);
             for (_, age) in &mut self.cards_seen {
                 *age += 1;
@@ -116,7 +138,7 @@ impl Reader {
             let skills = self.skills.update(&bars, &changes, self.deploys.in_bar(), scale);
             let op = |m: usize| self.squad.id(m).to_string();
             events.extend(changes.iter().map(|change| change.event(&self.squad)));
-            events.extend(skills.iter().map(|&skill| match skill {
+            events.extend(moved.iter().chain(&skills).map(|&skill| match skill {
                 SkillChange::Started(m) => BattleEvent::SkillStarted { op: op(m) },
                 SkillChange::Ended(m) => BattleEvent::SkillEnded { op: op(m) },
             }));
@@ -152,6 +174,12 @@ impl Reader {
     /// are being followed, each with where its bars are in the frame.
     pub fn followed(&self) -> impl Iterator<Item = (usize, (usize, usize))> + '_ {
         self.skills.followed()
+    }
+
+    /// How many of the followed members' bars showed when the operators
+    /// were last read.
+    pub fn in_sight(&self) -> usize {
+        self.skills.in_sight()
     }
 }
 
@@ -219,7 +247,7 @@ mod tests {
 
     use super::*;
     use crate::hud::{Speed, SELECT_SPEED};
-    use crate::testing::{avatar, draw_bars, draw_cards, full_hd, squad, Spec, WHITE_PX};
+    use crate::testing::{avatar, battle_screen as draw, squad, Bars, Hud, Spec};
 
     fn feed(clock: &mut Clock, states: &[HudState]) -> Vec<BattleEvent> {
         states.iter().flat_map(|&s| clock.update(s)).collect()
@@ -261,36 +289,6 @@ mod tests {
         assert_eq!(feed(&mut c, &[HudState::Absent, HudState::Absent]), vec![BattleEvent::Paused]);
         let x2 = HudState::Running(Speed::X2);
         assert_eq!(feed(&mut c, &[x2, x2]), vec![BattleEvent::Resumed, BattleEvent::SpeedChanged { speed: 2.0 }]);
-    }
-
-    /// What the buttons in a drawn frame show.
-    #[derive(Clone, Copy)]
-    enum Hud {
-        Running,
-        Selecting,
-    }
-
-    /// A unit's bars on the field: x, y, skill running, how full the skill
-    /// bar is.
-    type Bars = (usize, usize, bool, f64);
-
-    /// Draws one frame: the HUD, the cards left to right, and the bars of
-    /// units on the field.
-    fn draw(hud: Hud, cards: &[Spec], bars: &[Bars]) -> Vec<u8> {
-        let mut screen = full_hd();
-        screen.pause_bars(WHITE_PX);
-        match hud {
-            Hud::Running => screen.speed(Speed::X1),
-            Hud::Selecting => {
-                screen.play(1647.0, 61.0, 22.0, 22.0);
-                screen.play(1669.0, 61.0, 22.0, 22.0);
-            }
-        }
-        draw_cards(&mut screen.buf, cards);
-        for &(x, y, running, fill) in bars {
-            draw_bars(&mut screen.buf, x, y, 1.0, (running, fill));
-        }
-        screen.buf
     }
 
     /// Plays a short drawn battle through a reader and a battle tracker:
@@ -396,6 +394,46 @@ mod tests {
             }
         }
         assert_eq!(reader.deployed().count(), 0);
+    }
+
+    #[test]
+    fn a_window_resized_in_a_battle_keeps_its_operators_skills() {
+        use Spec::Card;
+        let (a, b, s) = (avatar(1), avatar(2), avatar(3));
+        let mut reader = Reader::with_squad(squad(&[("a", &a), ("b", &b)]));
+        let all = [Card(&s, 3), Card(&b, 2), Card(&a, 1)];
+        let placed = [Card(&s, 3), Card(&b, 2)];
+        let own = |running: bool, fill: f64| [(800usize, 520usize, running, fill)];
+        let mut events = Vec::new();
+        let mut show = |px: &[u8], height: usize, frames: usize| {
+            let frame = Frame::packed(1920, height, px).unwrap();
+            for _ in 0..frames {
+                events.extend(reader.read(&frame));
+            }
+        };
+        show(&draw(Hud::Running, &all, &[]), 1080, 8);
+        show(&draw(Hud::Selecting, &all, &[]), 1080, 3);
+        show(&draw(Hud::Running, &placed, &own(false, 0.5)), 1080, 8);
+
+        // The window grows taller: the same game, now with 60 black rows
+        // above it and below it, so everything sits 60 rows lower.
+        let taller = |px: Vec<u8>| -> Vec<u8> {
+            let bar = [0u8, 0, 0, 255].repeat(1920 * 60);
+            [bar.clone(), px, bar].concat()
+        };
+        show(&taller(draw(Hud::Running, &placed, &own(true, 1.0))), 1200, 4);
+        show(&taller(draw(Hud::Running, &placed, &own(false, 0.0))), 1200, 4);
+        let of_a: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                BattleEvent::Deployed { op } => Some(format!("deployed {op}")),
+                BattleEvent::Retreated { op } => Some(format!("retreated {op}")),
+                BattleEvent::SkillStarted { op } => Some(format!("skill on {op}")),
+                BattleEvent::SkillEnded { op } => Some(format!("skill off {op}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(of_a, ["deployed a", "skill on a", "skill off a"]);
     }
 
     #[test]

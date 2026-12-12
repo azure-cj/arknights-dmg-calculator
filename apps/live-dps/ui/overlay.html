@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live DPS panel</title>
+<link rel="stylesheet" href="overlay.css">
+</head>
+<body>
+<!-- The panel that floats over the game on PC. The window around it is
+     see-through and lets clicks through; only this box shows. -->
+<section id="panel" hidden>
+  <header>
+    <span id="state"></span>
+    <span id="clock" class="num"></span>
+    <span id="team" class="num"></span>
+  </header>
+  <ul id="rows"></ul>
+  <p id="note"></p>
+  <footer hidden>
+    <span>Total</span>
+    <span id="total" class="num"></span>
+  </footer>
+</section>
+<script src="overlay.js"></script>
+</body>
+</html>

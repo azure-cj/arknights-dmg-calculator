@@ -1,12 +1,16 @@
 //! Live DPS for Android and PC: pick a squad and their builds, set the enemy,
-//! and see each operator's DPS from the shared engine. The in-battle overlay
-//! comes later, once the screen reader exists.
+//! and see each operator's DPS from the shared engine. On PC, live mode
+//! watches the game's window and counts the damage as the battle goes
+//! (`live`), with a panel floating over the game (`overlay`).
 //!
 //! Game data and operator avatars are downloaded onto the device on first use;
 //! none of it ships inside the app.
 
 mod avatars;
 mod data;
+mod live;
+#[cfg(windows)]
+mod overlay;
 mod report;
 
 use std::path::PathBuf;
@@ -52,6 +56,8 @@ struct Status {
     outdated: bool,
     server: String,
     operators: usize,
+    /// Live mode works on this device: the game's window can be watched.
+    live: bool,
 }
 
 fn status_of(state: &AppState) -> Status {
@@ -59,7 +65,13 @@ fn status_of(state: &AppState) -> Status {
         Ok(data) => (data.is_some(), data.as_ref().map_or(0, |d| d.operators.len())),
         Err(_) => (false, 0),
     };
-    Status { ready, outdated: state.outdated && !ready, server: data::SERVER.into(), operators }
+    Status {
+        ready,
+        outdated: state.outdated && !ready,
+        server: data::SERVER.into(),
+        operators,
+        live: dps_capture::window::SUPPORTED,
+    }
 }
 
 /// Whether the game data is on the device yet.
@@ -137,7 +149,23 @@ pub fn run() {
                 data::Saved::Missing => (None, false),
             };
             app.manage(AppState { dir, data: Mutex::new(data), outdated });
+            app.manage(live::LiveState::default());
+            #[cfg(windows)]
+            app.manage(overlay::OverlayState::default());
             Ok(())
+        })
+        // The panel over the game has no close button of its own: without
+        // this, closing the app's window would leave it and the watch running.
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                live::stop(window.app_handle());
+            }
+            // The panel changes size when it moves to a screen with other
+            // scaling; where it goes depends on how wide it is.
+            #[cfg(windows)]
+            if let (overlay::LABEL, tauri::WindowEvent::Resized(size)) = (window.label(), event) {
+                overlay::resized(window.app_handle(), size.width);
+            }
         })
         .invoke_handler(tauri::generate_handler![
             status,
@@ -146,7 +174,12 @@ pub fn run() {
             operator,
             default_build,
             compute,
-            avatar
+            avatar,
+            live::live_windows,
+            live::live_start,
+            live::live_stop,
+            live::live_new_battle,
+            live::live_panel
         ])
         .run(tauri::generate_context!())
         .expect("error while running Live DPS");

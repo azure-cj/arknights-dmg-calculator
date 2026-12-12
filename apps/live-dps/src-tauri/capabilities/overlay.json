@@ -1,0 +1,7 @@
+{
+  "identifier": "overlay",
+  "description": "What the panel over the game may do: listen to the live numbers, nothing else.",
+  "windows": ["overlay"],
+  "platforms": ["windows"],
+  "permissions": ["core:event:default"]
+}

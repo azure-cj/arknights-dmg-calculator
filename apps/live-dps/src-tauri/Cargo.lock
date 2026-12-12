@@ -727,6 +727,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dps-capture"
+version = "0.1.0"
+dependencies = [
+ "dps-core",
+ "dps-vision",
+ "png",
+ "serde",
+ "windows",
+]
+
+[[package]]
 name = "dps-core"
 version = "0.1.0"
 dependencies = [
@@ -740,6 +751,13 @@ dependencies = [
  "dps-core",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "dps-vision"
+version = "0.1.0"
+dependencies = [
+ "dps-core",
 ]
 
 [[package]]
@@ -1825,8 +1843,10 @@ name = "live-dps"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "dps-capture",
  "dps-core",
  "dps-data",
+ "dps-vision",
  "serde",
  "serde_json",
  "tauri",

@@ -235,6 +235,19 @@ impl Battle {
         Ok(())
     }
 
+    /// Starts the numbers over without forgetting what's going on: the clock
+    /// and every operator's damage and times go back to zero, while who is
+    /// on the field, whose skill is on, the speed and the enemy stay.
+    pub fn clear_numbers(&mut self) {
+        self.game_time = 0.0;
+        for op in &mut self.ops {
+            op.total_damage = 0.0;
+            op.time_deployed = 0.0;
+            op.time_skill = 0.0;
+            op.bursts = 0;
+        }
+    }
+
     pub fn snapshot(&self) -> BattleSnapshot {
         let operators: Vec<OperatorSnapshot> = self
             .ops
@@ -329,6 +342,30 @@ mod tests {
         assert!(close(op(&s, "guard").live_dps, 500.0));
         assert!(close(op(&s, "caster").total_damage, 0.0));
         assert!(close(op(&s, "caster").live_dps, 0.0));
+    }
+
+    #[test]
+    fn clearing_the_numbers_keeps_what_is_going_on() {
+        let mut b = battle();
+        b.apply(deployed("guard")).unwrap();
+        b.apply(BattleEvent::SkillStarted { op: "guard".into() }).unwrap();
+        b.apply(BattleEvent::SpeedChanged { speed: 2.0 }).unwrap();
+        b.tick(5.0);
+        assert!(op(&b.snapshot(), "guard").total_damage > 0.0);
+
+        b.clear_numbers();
+        let s = b.snapshot();
+        let guard = op(&s, "guard");
+        assert_eq!((s.game_time, s.team_total_damage), (0.0, 0.0));
+        assert_eq!((guard.total_damage, guard.time_deployed, guard.time_skill, guard.bursts), (0.0, 0.0, 0.0, 0));
+        // Still on the field with the skill on, at double speed.
+        assert!(guard.deployed && guard.skill_active);
+        assert!(close(guard.live_dps, 1200.0));
+        assert_eq!(s.speed, 2.0);
+        b.tick(1.0);
+        let s = b.snapshot();
+        assert!(close(s.game_time, 2.0));
+        assert!(close(op(&s, "guard").total_damage, 2400.0));
     }
 
     #[test]

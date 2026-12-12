@@ -36,8 +36,9 @@ a fix there reaches both.
 | `crates/dps-core` | Damage formulas, stat math, and the live battle tracker |
 | `crates/dps-data` | Reads the game tables, converts them to a compact bundle, and turns an operator plus build into a tracker setup |
 | `crates/dps-vision` | The screen reader: turns captured frames into tracker events. It reads the game clock (speed, slow motion, pause) and sees operators placed, leaving the field and using their skills |
+| `crates/dps-capture` | Live on PC: takes pictures of the game's window, runs the screen reader on them and hands out the numbers a few times a second |
 | `crates/akdata` | Command-line tool: download tables and avatars, export the bundle, print an operator's DPS |
-| `apps/live-dps` | The Tauri 2 app for Android and PC: squad, operator builds and DPS (the live overlay comes next) |
+| `apps/live-dps` | The Tauri 2 app for Android and PC: squad, operator builds and DPS. On PC it also has live mode, with a panel over the game |
 
 ## Status
 
@@ -53,7 +54,8 @@ a fix there reaches both.
 | Screen reader, game clock: 1x/2x, slow motion while an operator is selected, pause, battle on screen | ✅ checked on 4 recordings |
 | Screen reader, operators: placed and leaving the field, from the deploy bar | ✅ checked on 3 recordings |
 | Screen reader, skills starting and ending, from the bars under each operator | ✅ checked on 2 recordings |
-| Live overlay (floating panel on Android, docked panel on PC) | ⏳ next: feed the screen reader from live capture |
+| Live mode on PC: watches the game's window, with the numbers in the app and in a panel over the game | ✅ checked by playing a recording in a window |
+| Live overlay on Android (floating panel over the game) | ⏳ next: screen capture on the phone |
 
 ## Phone app
 
@@ -80,6 +82,49 @@ the app anywhere.
 
 To run the same app on Windows: `cd apps/live-dps`, `npm install`, then
 `npx tauri dev`.
+
+## Live mode on PC
+
+The Windows app can watch the game while you play and count each operator's
+damage as the battle goes.
+
+1. Open the game in a window: an emulator, or
+   [scrcpy](https://github.com/Genymobile/scrcpy) showing your phone. Keep
+   the whole window on screen and not minimised. It can be behind other
+   windows.
+2. In the app, add the operators you bring and set their builds, then press
+   **Start live** and pick the game's window.
+3. Start a stage. The app's window shows every operator's damage per second,
+   total damage and whether their skill is on. A small panel with the same
+   numbers floats over the game, at its left or right edge. Clicks go
+   through it to the game, and it hides while you use another program.
+
+A new battle is noticed by itself. After ten seconds without a battle on
+screen, the next one counts as new, unless the operators that were on the
+field are still standing where they stood: looking at something else for a
+while doesn't lose the battle. **New battle** starts the numbers over by
+hand; in a battle it keeps who is on the field. The numbers are counted
+against the enemy set on the home screen.
+
+A running battle never stands still on screen. If no new picture comes for
+two seconds (the window was hidden, or the game hangs), the app stops
+counting and says so, and goes on when the pictures are back.
+
+The game should be drawn at least about 650 pixels tall. Below that the bars
+under the operators are too small to read their skills, and the app says so.
+It needs Windows 10 version 1903 or later; before Windows 11, Windows draws
+a yellow border around a window that is being watched.
+
+To see what the reader makes of any window, without the app:
+
+```bash
+cargo run --release -p dps-capture --example watch                                   # the windows on screen
+cargo run --release -p dps-capture --example watch -- 60 "<part of the title>" <operator id>...
+```
+
+It prints each change as it sees it for 60 seconds, then the totals. To try
+it without the game, play a recording in a window, for example
+`ffplay -an <video>`.
 
 ## Try it
 
@@ -314,6 +359,12 @@ two of them, six times in all; in the third the recognised operators have
 no skills, and none may be reported. The events are also fed to the live
 tracker, which refuses a skill for an operator that isn't on the field.
 
+Live capture is checked the same way: one of the recordings is played in a
+1280×720 window behind the other windows, and the app watches that window.
+Every event comes at the same moment as when the file is read directly,
+within 0.1 to 0.3 seconds, at about 30 pictures a second. Watching costs
+about 15% of one processor core on a small laptop.
+
 The recordings aren't in the repository (they belong to the people who made
 them). Their YouTube ids are listed in `crates/dps-vision/tests/footage.rs`,
 which expects them in `data/footage/<id>/video.mp4`; those tests are ignored
@@ -342,12 +393,17 @@ cargo run --release -p dps-vision --example operators -- <video> <fps> <start> <
   NDK, plus `rustup target add aarch64-linux-android`. Android Studio itself
   isn't required.
 
-**PC**
-- Captures the window of an emulator (MuMu, LDPlayer, BlueStacks), or of
-  [scrcpy](https://github.com/Genymobile/scrcpy) mirroring your phone over
-  USB. Phone players can use the PC version without an emulator this way.
+**PC (Windows)**
+- Takes pictures of one window through Windows.Graphics.Capture: an
+  emulator's, or [scrcpy](https://github.com/Genymobile/scrcpy)'s mirroring
+  your phone over USB. Phone players can use the PC version without an
+  emulator this way. It works while the window is covered by others, and
+  the mouse pointer isn't in the pictures.
 - The overlay is a transparent, always-on-top, click-through Tauri window
-  placed over the game window.
+  placed over the game window. It isn't in the pictures the reader gets.
+- So far it has been run against recordings played in a window, not against
+  an emulator. Emulators that draw their own toolbars inside the window
+  (around the game) aren't handled yet: use their full-screen mode.
 
 **iPhone:** not supported. iOS doesn't let one app draw over another, so an
 in-game overlay isn't possible there.
@@ -359,8 +415,19 @@ in-game overlay isn't possible there.
 - When a talent counts is read from its English text, so an unusual wording
   can put a talent in the wrong group.
 - Team buffs from other operators aren't applied yet.
-- The screen reader isn't fed from live capture yet, only from recordings,
-  so the overlay can't run yet.
+- Live mode runs on Windows only so far. On Android the screen reader isn't
+  fed from the phone's screen yet, so the overlay can't run there yet.
+- Live mode reads the inside of one window. The game has to fill it (black
+  bars around the game are fine, an emulator's own toolbars are not), all
+  of it has to be on screen, and it can't be minimised. A game drawn less
+  than about 650 pixels tall loses skill reading.
+- The panel over the game can sit at its left or right edge only, and it
+  shows while the game's program or the app is the one in use.
+- Resizing the game's window in a battle is followed as long as the game
+  keeps its shape. If its shape changes (say 16:9 to 4:3), the skills of
+  operators already on the field aren't followed until they're placed again.
+- A new try of a stage started within ten seconds of the last one is added
+  to it, until **New battle** is pressed.
 - A card showing a skin is only recognised if that skin's avatar was added.
   The app has base and Elite 2 art so far.
 - Skills are followed for operators the reader saw being placed. If it

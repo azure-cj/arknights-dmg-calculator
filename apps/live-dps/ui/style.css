@@ -339,3 +339,21 @@ button.talent[aria-checked="true"] { border-color: var(--accent); background: va
 .progress { display: flex; flex-direction: column; gap: 6px; }
 .bar { height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; }
 .bar span { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.3s ease; }
+
+/* Live */
+.tag.on { border-color: var(--accent); color: var(--accent-text); }
+.tag.wait { border-color: rgba(255, 181, 71, 0.5); color: #ffc872; }
+.totals { flex-direction: row; gap: 12px; }
+.totals > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.totals .label { flex: none; font-size: 11px; }
+.totals .num { font-size: 19px; font-weight: 600; }
+.live .row { min-height: 52px; }
+.live .row:hover { background: transparent; }
+.live .value .num { font-size: 16px; }
+.live li.off .name, .live li.off .value .num { color: var(--faint); }
+.live li.off .av { opacity: 0.45; }
+.live li.casting .value .num, .live li.casting [data-state] { color: var(--accent-text); }
+#windows .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.note { color: #ffc872; }
+.card p.error { color: var(--danger); }
+.page > .section > .seg { background: var(--card); }

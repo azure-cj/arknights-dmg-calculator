@@ -5,5 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Reads the Arknights battle screen (speed, pause, deploys, skills) and turns it into battle events for the live DPS tracker."
 
+[features]
+# Drawn battle screens (`dps_vision::testing`), for the tests of crates that
+# feed the reader.
+testing = []
+
 [dependencies]
 dps-core = { path = "../dps-core" }

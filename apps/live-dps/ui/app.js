@@ -8,6 +8,8 @@ const { listen } = window.__TAURI__.event;
 
 const STORE_KEY = 'livedps.v1';
 const DEFAULT_ENEMY = { def: 300, res: 20, targets: 1 };
+// The panel over the game in live mode: shown or not, and at which edge.
+const DEFAULT_PANEL = { show: true, side: 'left' };
 const RARITY_COLOR = { 6: '#F2A33A', 5: '#E8C547', 4: '#B79CFF', 3: '#4CC3FF', 2: '#9FD27A', 1: '#AEB6C2' };
 const integer = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 
@@ -39,12 +41,15 @@ function loadSaved() {
   try {
     const value = JSON.parse(localStorage.getItem(STORE_KEY));
     if (value && Array.isArray(value.squad)) {
-      return { squad: value.squad, enemy: { ...DEFAULT_ENEMY, ...value.enemy } };
+      const panel = { ...DEFAULT_PANEL, ...value.panel };
+      if (panel.side !== 'right') panel.side = 'left';
+      panel.show = Boolean(panel.show);
+      return { squad: value.squad, enemy: { ...DEFAULT_ENEMY, ...value.enemy }, panel };
     }
   } catch (_) {
     // First run, or storage isn't readable.
   }
-  return { squad: [], enemy: { ...DEFAULT_ENEMY } };
+  return { squad: [], enemy: { ...DEFAULT_ENEMY }, panel: { ...DEFAULT_PANEL } };
 }
 
 function persist() {
@@ -77,9 +82,14 @@ function currentEnemy() {
   };
 }
 
+// A saved build with the number of targets from the enemy section, which is
+// where the player sets it.
+function withTargets(build) {
+  return { ...build, targets: Math.max(1, Math.round(Number(saved.enemy.targets) || 1)) };
+}
+
 function compute(id, build) {
-  const targets = Math.max(1, Math.round(Number(saved.enemy.targets) || 1));
-  return invoke('compute', { id, build: { ...build, targets }, enemy: currentEnemy() });
+  return invoke('compute', { id, build: withTargets(build), enemy: currentEnemy() });
 }
 
 // -------------------------------------------------------------------- avatars
@@ -166,7 +176,7 @@ window.addEventListener('popstate', () => {
 function showFirstRun(status = {}) {
   const intro = status.outdated
     ? "This version of the app reads more from the game data, like talents, so it needs a fresh copy. It's about 2.5 MB. Your squad stays as it is."
-    : "First, the app downloads the game data: every operator, skill and module from the English server. It's about 2.5 MB and stays on this phone.";
+    : "First, the app downloads the game data: every operator, skill and module from the English server. It's about 2.5 MB and stays on this device.";
   $('#app').innerHTML = `
     <section class="onboard">
       <div class="logo" aria-hidden="true"><i></i><i></i><i></i></div>
@@ -217,11 +227,7 @@ function showHome() {
       <h1>Live DPS</h1>
       <span class="tag" title="Game data from the English server">EN</span>
     </header>
-    <section class="card" aria-labelledby="overlay-title">
-      <span class="soon">Coming next</span>
-      <h2 id="overlay-title">Live overlay</h2>
-      <p>The panel that floats over your battle isn't built yet: the app first has to learn to read the battle screen. For now, set up your squad and compare their damage.</p>
-    </section>
+    ${liveCard()}
     <section class="section" aria-labelledby="squad-title">
       <div class="section-head">
         <h2 class="label" id="squad-title">Squad · <span id="squad-count">0</span></h2>
@@ -247,7 +253,28 @@ function showHome() {
     });
   }
   $('#add').addEventListener('click', openSearch);
+  $('#live')?.addEventListener('click', openWindows);
   renderSquad();
+}
+
+// The card at the top of the home screen: live mode where the device has
+// it, and what's still to come where it doesn't.
+function liveCard() {
+  if (!canLive) {
+    return `
+    <section class="card" aria-labelledby="overlay-title">
+      <span class="soon">Coming next</span>
+      <h2 id="overlay-title">Live overlay</h2>
+      <p>Counting damage while you play works in the PC app so far. On this device it comes next. For now, set up your squad and compare their damage.</p>
+    </section>`;
+  }
+  return `
+    <section class="card" aria-labelledby="overlay-title">
+      <h2 id="overlay-title">Live</h2>
+      <p>Watches the game's window and counts each operator's damage as the battle goes. Open the game first: an emulator, or scrcpy showing your phone.</p>
+      <button class="btn primary" id="live" type="button" disabled>Start live</button>
+      <p class="error" id="live-note"${liveNote ? '' : ' hidden'}>${esc(liveNote)}</p>
+    </section>`;
 }
 
 let squadRenders = 0;
@@ -259,6 +286,8 @@ async function renderSquad() {
   const enemy = currentEnemy();
   $('#squad-count').textContent = saved.squad.length;
   $('#versus').textContent = `vs DEF ${num(enemy.def)} · RES ${num(enemy.res)}`;
+  const start = $('#live');
+  if (start) start.disabled = !saved.squad.length;
   if (!saved.squad.length) {
     list.innerHTML = '<li class="empty faint small">No operators yet. Add the ones you bring to a stage.</li>';
     return;
@@ -637,11 +666,281 @@ function setElite(op, b, elite) {
   dropLockedModule(op, b);
 }
 
+// ----------------------------------------------------------------------- live
+
+// A game drawn smaller than this part of 1080 pixels tall has bars under
+// its operators too small to read reliably.
+const SMALL_GAME = 0.6;
+
+let canLive = false; // this device can watch the game's window
+let live = null; // while a watch runs: { stops, rows, unseen, shown }
+let liveNote = ''; // why the last watch ended, for the home screen
+
+const clock = (seconds) => {
+  const whole = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
+};
+
+// What a window is, in a few words: the program it belongs to and its size.
+function windowLine(w) {
+  const size = w.minimized ? 'minimised' : `${w.width}×${w.height}`;
+  return w.app ? `${w.app} · ${size}` : size;
+}
+
+async function openWindows() {
+  const sheet = openSheet(`
+    <div class="sheet-head">
+      <h2 class="grow">Pick the game's window</h2>
+      <button class="icon-btn" type="button" data-close aria-label="Close">${ICON_CLOSE}</button>
+    </div>
+    <p class="faint small">An emulator, or scrcpy showing your phone. Keep the whole window on screen, and not minimised.</p>
+    <p class="error" id="windows-error" hidden></p>
+    <ul class="rows" id="windows"><li class="empty faint small">Looking…</li></ul>`);
+  const list = $('#windows', sheet);
+  try {
+    const windows = await invoke('live_windows');
+    if (!list.isConnected) return;
+    if (!windows.length) {
+      list.innerHTML = '<li class="empty faint small">No windows found. Open the game first.</li>';
+      return;
+    }
+    list.innerHTML = windows
+      .map(
+        (w) => `<li><button class="row" type="button" data-window="${esc(w.id)}">
+        <span class="grow"><span class="name">${esc(w.title)}</span><span class="sub">${esc(windowLine(w))}</span></span>
+        ${ICON_CHEVRON}
+      </button></li>`,
+      )
+      .join('');
+    for (const node of $$('[data-window]', list)) {
+      node.addEventListener('click', () => startLive(Number(node.dataset.window)));
+    }
+  } catch (err) {
+    if (list.isConnected) list.innerHTML = `<li class="empty error">${esc(err)}</li>`;
+  }
+}
+
+async function startLive(windowId) {
+  // One start at a time: a second would begin a second watch.
+  if (live) return;
+  const buttons = $$('#windows button');
+  const error = $('#windows-error');
+  for (const node of buttons) node.disabled = true;
+  if (error) error.hidden = true;
+  // Listening comes first, so nothing the watch says right away is missed.
+  const mine = { stops: [], rows: null, unseen: [], shown: false, last: null };
+  live = mine;
+  try {
+    mine.stops = await Promise.all([
+      listen('live-update', (event) => {
+        if (live !== mine) return;
+        mine.last = event.payload;
+        if (mine.shown) renderLive(event.payload);
+      }),
+      // Sent only when the watch ends by itself: its window was closed.
+      listen('live-stopped', (event) => {
+        if (live === mine) leaveLive(event.payload.reason);
+      }),
+    ]);
+    const started = await invoke('live_start', {
+      window: windowId,
+      squad: saved.squad.map((member) => ({ id: member.id, build: withTargets(member.build) })),
+      enemy: currentEnemy(),
+      panel: saved.panel,
+    });
+    if (live !== mine) return; // it ended while starting
+    mine.unseen = started.unseen;
+    // Only the window list is closed: another sheet opened meanwhile stays.
+    if ($('#windows')) history.back();
+    showLive();
+  } catch (err) {
+    for (const stop of mine.stops) stop();
+    if (live === mine) live = null;
+    for (const node of buttons) node.disabled = false;
+    if (error) {
+      error.hidden = false;
+      error.textContent = `Couldn't start: ${err}`;
+    }
+  }
+}
+
+function showLive() {
+  const enemy = currentEnemy();
+  const unseen = live.unseen.length
+    ? `<p class="error">Not followed, because their picture couldn't be loaded: ${esc(live.unseen.join(', '))}. Check the connection and start again.</p>`
+    : '';
+  $('#app').innerHTML = `
+    <header class="top">
+      <h1>Live</h1>
+      <span class="tag" id="live-state">Looking</span>
+    </header>
+    <section class="card totals" aria-label="The whole squad">
+      <div><span class="label">Squad DPS</span><span class="num" id="team-dps">0</span></div>
+      <div><span class="label">Damage</span><span class="num" id="team-total">0</span></div>
+      <div><span class="label">Game time</span><span class="num" id="live-clock">0:00</span></div>
+    </section>
+    <p class="muted small" id="live-hint" hidden></p>
+    <section class="section" aria-labelledby="live-squad-title">
+      <div class="section-head">
+        <h2 class="label" id="live-squad-title">Operators</h2>
+        <span class="faint small">vs DEF ${num(enemy.def)} · RES ${num(enemy.res)}</span>
+      </div>
+      <ul class="rows live" id="live-rows" aria-live="off"><li class="empty faint small">Waiting for the first picture…</li></ul>
+      ${unseen}
+    </section>
+    <section class="section" aria-labelledby="panel-title">
+      <h2 class="label" id="panel-title">Panel over the game</h2>
+      <div class="seg" id="panel-choice" role="group" aria-labelledby="panel-title">
+        <button type="button" data-panel="left">Left</button>
+        <button type="button" data-panel="right">Right</button>
+        <button type="button" data-panel="off">Off</button>
+      </div>
+      <p class="error" id="panel-error" hidden></p>
+    </section>
+    <div class="actions">
+      <button class="btn" id="new-battle" type="button">New battle</button>
+      <button class="btn danger" id="stop-live" type="button">Stop</button>
+    </div>
+    <p class="faint small" id="live-foot"></p>
+    <p class="small note" id="live-small" hidden>The game is drawn small here, so skills may be missed. Make its window bigger if you can.</p>`;
+  for (const node of $$('[data-panel]')) node.addEventListener('click', () => choosePanel(node.dataset.panel));
+  markPanel();
+  $('#new-battle').addEventListener('click', () => invoke('live_new_battle'));
+  $('#stop-live').addEventListener('click', async () => {
+    const mine = live;
+    $('#stop-live').disabled = true;
+    try {
+      await invoke('live_stop');
+    } finally {
+      if (live === mine) leaveLive(null);
+    }
+  });
+  live.shown = true;
+  if (live.last) renderLive(live.last);
+}
+
+function markPanel() {
+  const chosen = saved.panel.show ? saved.panel.side : 'off';
+  for (const node of $$('[data-panel]')) node.setAttribute('aria-pressed', String(node.dataset.panel === chosen));
+}
+
+async function choosePanel(choice) {
+  saved.panel = choice === 'off' ? { ...saved.panel, show: false } : { show: true, side: choice };
+  persist();
+  markPanel();
+  const error = $('#panel-error');
+  try {
+    await invoke('live_panel', { panel: saved.panel });
+    if (error) error.hidden = true;
+  } catch (err) {
+    if (error) {
+      error.hidden = false;
+      error.textContent = String(err);
+    }
+  }
+}
+
+// What the tag in the corner says for each thing the screen can show.
+const LIVE_STATES = {
+  looking: { tag: 'Looking', hint: 'Looking for a battle in the window. Start a stage in the game.' },
+  battle: { tag: '', hint: '' },
+  paused: { tag: 'Paused', hint: '' },
+  away: { tag: 'No battle', hint: 'No battle on screen now. These are the numbers of the last one.' },
+  hidden: { tag: 'Hidden', hint: "No pictures are coming from the game's window. If it's minimised or hidden, bring it back." },
+};
+
+function renderLive(update) {
+  if (!$('#live-rows')) return;
+  const battle = update.battle;
+  const state = LIVE_STATES[update.screen] || LIVE_STATES.looking;
+  const tag = $('#live-state');
+  tag.textContent = update.screen === 'battle' ? `${battle.speed}×` : state.tag;
+  tag.classList.toggle('on', update.screen === 'battle');
+  tag.classList.toggle('wait', update.screen === 'paused' || update.screen === 'hidden');
+  const hint = $('#live-hint');
+  hint.hidden = !state.hint;
+  hint.textContent = state.hint;
+  $('#team-dps').textContent = num(battle.team_live_dps);
+  $('#team-total').textContent = num(battle.team_total_damage);
+  $('#live-clock').textContent = clock(battle.game_time);
+  $('#live-foot').textContent = update.width
+    ? `Reading a ${update.width}×${update.height} picture, ${Math.round(update.pictures_per_second)} a second.`
+    : '';
+  $('#live-small').hidden = !(update.scale != null && update.scale < SMALL_GAME);
+
+  if (!live.rows) {
+    live.rows = new Map();
+    buildLiveRows(battle.operators);
+  }
+  for (const o of battle.operators) {
+    const row = live.rows.get(o.id);
+    if (!row) continue;
+    row.node.classList.toggle('off', !o.deployed);
+    row.node.classList.toggle('casting', o.skill_active);
+    row.dps.textContent = o.deployed ? num(o.live_dps) : '–';
+    let what = 'Not placed yet';
+    if (o.skill_active) what = 'Skill on';
+    else if (o.deployed) what = 'On the field';
+    else if (o.time_deployed > 0) what = 'Off the field';
+    if (o.bursts) what += ` · ${o.bursts} skill ${o.bursts === 1 ? 'use' : 'uses'}`;
+    row.state.textContent = what;
+    row.total.textContent = `${num(o.total_damage)} damage`;
+  }
+}
+
+// One row per operator, in squad order, so the rows never jump about.
+async function buildLiveRows(operators) {
+  const mine = live;
+  const list = $('#live-rows');
+  const rows = await Promise.all(
+    operators.map(async (o) => {
+      const member = saved.squad.find((m) => m.id === o.id);
+      const elite = member ? member.build.elite : 0;
+      let picture = '';
+      try {
+        picture = tile(await operatorDetail(o.id), 36, elite);
+      } catch (_) {
+        // No picture, then: the name is enough.
+      }
+      return `<li class="off" data-op="${esc(o.id)}"><div class="row">
+        ${picture}
+        <span class="grow"><span class="name">${esc(o.name)}</span><span class="sub" data-state>Not placed yet</span></span>
+        <span class="value"><span class="num" data-dps>–</span><span class="sub" data-total>0 damage</span></span>
+      </div></li>`;
+    }),
+  );
+  if (live !== mine || !list.isConnected) return;
+  list.innerHTML = rows.join('');
+  for (const node of $$('[data-op]', list)) {
+    mine.rows.set(node.dataset.op, {
+      node,
+      dps: $('[data-dps]', node),
+      state: $('[data-state]', node),
+      total: $('[data-total]', node),
+    });
+  }
+  fillAvatars(list);
+  if (mine.last) renderLive(mine.last);
+}
+
+function leaveLive(reason) {
+  if (!live) return;
+  for (const stop of live.stops) stop();
+  live = null;
+  liveNote = reason ? `Live stopped: ${reason}.` : '';
+  if ($('#windows')) history.back();
+  showHome();
+}
+
 // ----------------------------------------------------------------------- boot
 
 async function boot() {
   try {
     const status = await invoke('status');
+    canLive = Boolean(status.live);
+    // A page that was reloaded knows nothing of a watch it started before:
+    // it's ended here, or it would run on with nothing to stop it.
+    if (canLive) await invoke('live_stop').catch(() => {});
     if (status.ready) showHome();
     else showFirstRun(status);
   } catch (err) {

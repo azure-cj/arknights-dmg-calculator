@@ -1,0 +1,229 @@
+//! Live mode on PC: watches the game's window and sends the battle's
+//! numbers to the page, and to the panel floating over the game, as it goes.
+//!
+//! The page starts a watch with the squad it has saved. A thread of its own
+//! then takes pictures of the window, reads them, and sends a `live-update`
+//! event a few times a second, until the page stops it. If the watch ends
+//! by itself (the window was closed), it says so with `live-stopped`.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use dps_capture::watch::{self, Control, Report};
+use dps_capture::{window, Picture, WindowInfo};
+use dps_core::Enemy;
+use dps_data::BuildChoice;
+use dps_vision::{Live, Squad};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::{avatars, AppState};
+
+/// The numbers, a few times a second: a [`dps_capture::Update`].
+const UPDATE: &str = "live-update";
+/// The watch ended by itself: a [`Stopped`].
+const STOPPED: &str = "live-stopped";
+
+/// The watch that's running, if one is.
+#[derive(Default)]
+pub struct LiveState {
+    watch: Mutex<Option<Running>>,
+    /// Held for the whole of a start, so that two can't each begin a watch.
+    starting: Mutex<()>,
+}
+
+struct Running {
+    stop: Arc<AtomicBool>,
+    ask: Sender<Control>,
+    thread: JoinHandle<()>,
+}
+
+/// One squad member as the page keeps it.
+#[derive(Deserialize)]
+pub struct Member {
+    id: String,
+    build: BuildChoice,
+}
+
+#[derive(Serialize)]
+pub struct Started {
+    /// Squad members that can't be followed, by name: their picture
+    /// couldn't be had, and the reader knows a card by its picture.
+    unseen: Vec<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct Stopped {
+    /// Why the watch ended.
+    reason: String,
+}
+
+/// The windows the game could be in.
+#[tauri::command]
+pub fn live_windows() -> Vec<WindowInfo> {
+    window::list()
+}
+
+/// Starts watching the window `window` (an id from [`live_windows`]) with
+/// this squad, in place of any watch already running.
+#[tauri::command]
+pub async fn live_start(app: AppHandle, window: u64, squad: Vec<Member>, enemy: Enemy, panel: Panel) -> Result<Started, String> {
+    tauri::async_runtime::spawn_blocking(move || start(&app, window, squad, enemy, panel)).await.map_err(|e| e.to_string())?
+}
+
+/// Ends the watch, if one runs.
+#[tauri::command]
+pub async fn live_stop(app: AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || stop(&app)).await;
+}
+
+/// Starts the numbers over. In a battle, who is on the field stays known.
+#[tauri::command]
+pub fn live_new_battle(state: State<'_, LiveState>) {
+    if let Ok(watch) = state.watch.lock() {
+        if let Some(running) = watch.as_ref() {
+            let _ = running.ask.send(Control::NewBattle);
+        }
+    }
+}
+
+/// What the page chooses about the panel over the game. Only PC has one.
+#[derive(Clone, Copy, Deserialize)]
+pub struct Panel {
+    show: bool,
+    #[cfg(windows)]
+    #[serde(default)]
+    side: crate::overlay::Side,
+}
+
+/// Shows, hides or moves the panel over the game while a watch runs.
+#[tauri::command]
+pub async fn live_panel(app: AppHandle, panel: Panel) -> Result<(), String> {
+    let watching = app.state::<LiveState>().watch.lock().map(|watch| watch.is_some()).unwrap_or(false);
+    set_panel(&app, panel, watching)
+}
+
+#[cfg(windows)]
+fn set_panel(app: &AppHandle, panel: Panel, watching: bool) -> Result<(), String> {
+    crate::overlay::set(app, panel.show && watching, panel.side).map_err(|e| format!("the panel couldn't be shown: {e}"))
+}
+
+#[cfg(not(windows))]
+fn set_panel(_: &AppHandle, panel: Panel, _: bool) -> Result<(), String> {
+    let _ = panel.show;
+    Ok(())
+}
+
+fn start(app: &AppHandle, id: u64, squad: Vec<Member>, enemy: Enemy, panel: Panel) -> Result<Started, String> {
+    let state = app.state::<LiveState>();
+    let _one_at_a_time = state.starting.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    stop(app);
+    let (live, unseen) = prepare(&app.state::<AppState>(), squad, enemy)?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (ask, controls) = mpsc::channel();
+    let (opened, wait) = mpsc::sync_channel::<Result<(), String>>(1);
+    let (flag, emitter) = (stop.clone(), app.clone());
+    let thread = thread::Builder::new()
+        .name("live watch".into())
+        .spawn(move || {
+            // The window has to be opened on the thread that takes its
+            // pictures.
+            let source = match window::open(id) {
+                Ok(source) => source,
+                Err(e) => {
+                    let _ = opened.send(Err(e.to_string()));
+                    return;
+                }
+            };
+            let _ = opened.send(Ok(()));
+            let ended = watch::run(source, live, &flag, &controls, |report| {
+                if let Report::Update(update) = report {
+                    #[cfg(windows)]
+                    crate::overlay::follow(&emitter, update.window.as_ref());
+                    let _ = emitter.emit(UPDATE, update);
+                }
+            });
+            // Asked to stop, it goes quietly: whoever asked knows. Only an
+            // end of its own is news (the window was closed).
+            if let Err(why) = ended {
+                #[cfg(windows)]
+                crate::overlay::close(&emitter);
+                let _ = emitter.emit(STOPPED, Stopped { reason: why.to_string() });
+            }
+        })
+        .map_err(|e| format!("the watch couldn't start: {e}"))?;
+    wait.recv().map_err(|_| "the watch ended before it began".to_string())??;
+
+    let before = state.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).replace(Running { stop, ask, thread });
+    // There shouldn't be one: it was stopped above, and starts take turns.
+    // But a watch nobody holds could never be stopped.
+    if let Some(before) = before {
+        before.end();
+    }
+    // Without the panel the numbers still show in the app's own window.
+    let _ = set_panel(app, panel, true);
+    Ok(Started { unseen })
+}
+
+impl Running {
+    /// Tells the watch to stop and waits until it has.
+    fn end(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.thread.join();
+    }
+}
+
+/// Ends the running watch, if any, and waits for it to be gone.
+pub fn stop(app: &AppHandle) {
+    let running = app.state::<LiveState>().watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+    if let Some(running) = running {
+        running.end();
+    }
+    #[cfg(windows)]
+    crate::overlay::close(app);
+}
+
+/// The reader and the tracker for this squad. Members named twice count
+/// once: the tracker knows them by id.
+fn prepare(state: &AppState, squad: Vec<Member>, enemy: Enemy) -> Result<(Live, Vec<String>), String> {
+    let folder = state.dir.join("images");
+    let mut known = Squad::new();
+    let (mut setups, mut unseen, mut ids) = (Vec::new(), Vec::new(), HashSet::new());
+    // The pictures are normally on the device already: the squad list
+    // fetched them. One that isn't is asked for here, until the wiki fails
+    // to answer once: the start mustn't wait on it for every operator.
+    let mut wiki_answers = true;
+    let pictures_of = |id: &str| -> Vec<Picture> {
+        avatars::on_disk(&folder, id).iter().filter_map(|bytes| Picture::from_png(bytes).ok()).collect()
+    };
+    for member in squad {
+        if !ids.insert(member.id.clone()) {
+            continue;
+        }
+        let (setup, name, has_e2) = state.with_op(&member.id, |op| {
+            let setup = op.setup(&member.build).map_err(|e| format!("{}: {e}", op.name))?;
+            Ok((setup, op.name.clone(), op.phases.len() > 2))
+        })?;
+        setups.push(setup);
+        // Both the base and the Elite 2 art: the card shows whichever the
+        // player has set.
+        let mut pictures = pictures_of(&member.id);
+        if pictures.is_empty() && wiki_answers {
+            wiki_answers = avatars::look_up_once(&folder, &member.id, &name, has_e2).is_ok();
+            pictures = pictures_of(&member.id);
+        }
+        if pictures.is_empty() {
+            unseen.push(name);
+        } else {
+            known.add(member.id, &pictures.iter().map(Picture::frame).collect::<Vec<_>>());
+        }
+    }
+    if setups.is_empty() {
+        return Err("add an operator to the squad first".into());
+    }
+    Ok((Live::new(known, setups, enemy), unseen))
+}

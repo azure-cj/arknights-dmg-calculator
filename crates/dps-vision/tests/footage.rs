@@ -14,10 +14,10 @@
 
 use std::path::PathBuf;
 
-use dps_core::{Battle, BattleEvent, Enemy, OperatorSetup};
+use dps_core::{AttackProfile, Battle, BattleEvent, Enemy, OperatorSetup};
 use dps_vision::hud::dp_bar_fill;
 use dps_vision::video::{Span, Video};
-use dps_vision::{Frame, HudState, Layout, Reader, Speed, Squad};
+use dps_vision::{Frame, HudState, Layout, Live, Reader, Speed, Squad};
 
 fn clip(id: &str) -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/footage");
@@ -254,4 +254,39 @@ fn sees_operators_placed_and_leaving_through_subtitles() {
             (108.5, 110.0, "retreated char_502_nblade"),
         ],
     );
+}
+
+#[test]
+#[ignore]
+fn a_live_session_counts_skill_time_on_the_games_clock() {
+    // Ch'en the Dawnstreak's skill bar is orange from 35.4 to 42.2 s of the
+    // video and from 58.1 to 67.7 s, with the game at 2x but for 0.6 s of
+    // slow motion at the end of the first stretch: about 12.3 and 19.2
+    // seconds on the game's clock. (The player ends the first use early;
+    // the bar drains at the same rate both times.)
+    let id = "char_1050_chen3";
+    let hits = |atk: f64| AttackProfile { base_atk: atk, ..AttackProfile::default() };
+    let setup = OperatorSetup { id: id.into(), normal: hits(100.0), skill: hits(300.0), ..OperatorSetup::default() };
+    let mut live = Live::new(squad(&[id]), vec![setup], Enemy { def: 0.0, res: 0.0 });
+    let mut video = Video::open(&clip("iNjTIJvJI48"), Span { start: 10.0, length: Some(80.0), fps: Some(30.0) }).unwrap();
+    let mut skill_time_at_each_end = Vec::new();
+    while let Some((t, frame)) = video.next_frame().unwrap() {
+        for event in live.frame(&frame, t) {
+            if matches!(event, BattleEvent::SkillEnded { .. }) {
+                skill_time_at_each_end.push(live.snapshot().operators[0].time_skill);
+            }
+        }
+    }
+    assert_eq!((live.battles(), live.refused()), (1, 0));
+    let [first, both] = skill_time_at_each_end[..] else { panic!("skill ends: {skill_time_at_each_end:?}") };
+    let second = both - first;
+    assert!((first - 12.3).abs() < 0.7, "first use: {first:.2} s of game time");
+    assert!((second - 19.2).abs() < 0.7, "second use: {second:.2} s of game time");
+
+    let snapshot = live.snapshot();
+    let chen = &snapshot.operators[0];
+    // She's on the field with her third use running when the stretch ends.
+    assert!(chen.deployed && chen.skill_active, "{chen:?}");
+    let expected = 100.0 * (chen.time_deployed - chen.time_skill) + 300.0 * chen.time_skill;
+    assert!((chen.total_damage - expected).abs() < 1e-6, "{chen:?}");
 }

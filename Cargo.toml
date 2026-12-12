@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/dps-core", "crates/dps-data", "crates/dps-vision", "crates/akdata"]
+members = ["crates/dps-core", "crates/dps-data", "crates/dps-vision", "crates/dps-capture", "crates/akdata"]
 # The Tauri app is its own workspace; see apps/live-dps.
 exclude = ["apps"]
 

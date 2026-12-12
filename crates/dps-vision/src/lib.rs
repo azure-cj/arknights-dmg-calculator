@@ -16,11 +16,12 @@ pub mod deploys;
 pub mod field;
 pub mod frame;
 pub mod hud;
+pub mod live;
 pub mod reader;
 pub mod skills;
 pub mod squad;
-#[cfg(test)]
-mod testing;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod video;
 
 pub use blobs::{Blob, Mask};
@@ -28,5 +29,6 @@ pub use cards::{keep_hidden, read_bar, Bar, Card};
 pub use field::{read_bars, FieldBar, SkillBar};
 pub use frame::{game_area, Frame, FrameError, Rect};
 pub use hud::{HudState, Layout, Speed, SELECT_SPEED};
+pub use live::Live;
 pub use reader::Reader;
 pub use squad::Squad;

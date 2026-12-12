@@ -1,0 +1,68 @@
+/* The panel over the game. Everything but the panel itself stays
+   see-through, so the page must never paint a background. */
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  color: #f2f4f7;
+  font: 12.5px/1.3 Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  user-select: none;
+  cursor: default;
+}
+
+[hidden] { display: none !important; }
+
+.num {
+  font-family: "JetBrains Mono", ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+#panel {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(9, 12, 16, 0.78);
+}
+
+header { display: flex; align-items: baseline; gap: 8px; }
+#state {
+  padding: 0 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.12);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+#state.on { background: rgba(76, 195, 255, 0.22); color: #9fdcff; }
+#state.wait { background: rgba(255, 181, 71, 0.2); color: #ffc872; }
+#clock { color: #aeb6c2; }
+#team { margin-left: auto; font-size: 14px; font-weight: 600; }
+#team::after { content: " /s"; font-size: 11px; font-weight: 400; color: #aeb6c2; }
+#team:empty::after { content: ""; }
+
+ul { list-style: none; margin: 5px 0 0; padding: 4px 0 0; border-top: 1px solid rgba(255, 255, 255, 0.12); }
+ul:empty { display: none; }
+li { display: flex; align-items: baseline; gap: 6px; height: 19px; }
+li .name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+li .dps { width: 52px; text-align: right; font-weight: 600; }
+li .sum { width: 48px; text-align: right; color: #aeb6c2; }
+li.skill .dps { color: #7fd4ff; }
+li.off .name, li.off .dps { color: #8b94a3; }
+
+#note { margin: 5px 0 0; color: #aeb6c2; }
+#note:empty { display: none; }
+
+footer {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  color: #aeb6c2;
+}
+footer .num { color: #f2f4f7; font-weight: 600; }

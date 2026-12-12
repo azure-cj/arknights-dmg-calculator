@@ -294,3 +294,41 @@ impl Screen {
 pub fn full_hd() -> Screen {
     Screen::new(1920, 1080, Rect { x: 0, y: 0, w: 1920, h: 1080 })
 }
+
+/// What the buttons in the top-right corner of a drawn screen show.
+#[derive(Clone, Copy)]
+pub enum Hud {
+    /// "1X" and the pause bars: normal play.
+    Running,
+    /// The arrows without a speed: an operator is selected or being placed.
+    Selecting,
+    /// No buttons at all: menus, loading, results.
+    Away,
+}
+
+/// A unit's bars on the field: x, y, skill running, how full the skill bar
+/// is.
+pub type Bars = (usize, usize, bool, f64);
+
+/// A whole 1920x1080 battle screen: the buttons, the cards left to right,
+/// and the bars of units on the field at full health.
+pub fn battle_screen(hud: Hud, cards: &[Spec], bars: &[Bars]) -> Vec<u8> {
+    let mut screen = full_hd();
+    match hud {
+        Hud::Running => {
+            screen.pause_bars(WHITE_PX);
+            screen.speed(Speed::X1);
+        }
+        Hud::Selecting => {
+            screen.pause_bars(WHITE_PX);
+            screen.play(1647.0, 61.0, 22.0, 22.0);
+            screen.play(1669.0, 61.0, 22.0, 22.0);
+        }
+        Hud::Away => {}
+    }
+    draw_cards(&mut screen.buf, cards);
+    for &(x, y, running, fill) in bars {
+        draw_bars(&mut screen.buf, x, y, 1.0, (running, fill));
+    }
+    screen.buf
+}

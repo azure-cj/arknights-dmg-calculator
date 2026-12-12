@@ -24,6 +24,15 @@ ureq = "2"
 base64 = "0.22"
 dps-core = { path = "../../../crates/dps-core" }
 dps-data = { path = "../../../crates/dps-data" }
+dps-vision = { path = "../../../crates/dps-vision" }
+dps-capture = { path = "../../../crates/dps-capture" }
+
+# The screen reader has to keep up with the game in a debug build too.
+[profile.dev.package.dps-vision]
+opt-level = 3
+
+[profile.dev.package.dps-capture]
+opt-level = 3
 
 [profile.release]
 codegen-units = 1

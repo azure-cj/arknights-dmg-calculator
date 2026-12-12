@@ -1,0 +1,555 @@
+//! A battle followed live: screen frames in, the tracker's numbers out.
+//!
+//! [`Live`] puts the screen reader and the battle tracker together. Give it
+//! every captured frame with the time it was taken; it reads the frame,
+//! passes what changed to the tracker, and counts the time since the frame
+//! before. When a battle has been off the screen for a while and one shows
+//! again, it's a new battle and the numbers start over, unless the operators
+//! that were on the field are still standing where they stood.
+
+use dps_core::{Battle, BattleEvent, BattleSnapshot, Enemy, OperatorSetup};
+
+use crate::frame::Frame;
+use crate::hud::HudState;
+use crate::reader::Reader;
+use crate::squad::Squad;
+
+/// The least time between two readings of the operators, in seconds. Their
+/// changes are counted in readings, which suits about ten a second, however
+/// many frames come in.
+pub const OPERATOR_STEP: f64 = 0.09;
+
+/// The most time one frame can add to the battle, in seconds. After a longer
+/// break (the capture stalled, the window was hidden) what happened in
+/// between isn't known, so it isn't counted.
+pub const LONGEST_STEP: f64 = 2.0;
+
+/// With no battle on screen for this many seconds, the next one to show may
+/// be a new battle. Shorter breaks (a boss's entrance, a line of story)
+/// belong to the battle around them.
+pub const NEW_BATTLE_AFTER: f64 = 10.0;
+
+/// After such a break with operators on the field, their bars say whether
+/// it's still the same battle: if none of them shows on this many readings
+/// of the field, it's a new one. The player may only have looked at
+/// something else for a while.
+pub const SAME_BATTLE_READINGS: u32 = 10;
+
+pub struct Live {
+    squad: Squad,
+    setups: Vec<OperatorSetup>,
+    enemy: Enemy,
+    reader: Reader,
+    battle: Battle,
+    /// When the last frame came, on the caller's clock.
+    last_frame: Option<f64>,
+    /// When the operators were last read.
+    last_operators: Option<f64>,
+    /// Since when no battle has been on screen, once one was.
+    away_since: Option<f64>,
+    /// This battle has shown on screen.
+    begun: bool,
+    /// A battle is back after a long break and it isn't known yet whether
+    /// it's the same one: the readings of the field since, none of which
+    /// showed the bars followed before.
+    returning: Option<u32>,
+    battles: u32,
+    refused: u32,
+}
+
+impl Live {
+    /// `squad` holds the avatars the operators are recognised by, and
+    /// `setups` what the tracker needs to count their damage; the two go
+    /// together by operator id.
+    pub fn new(squad: Squad, setups: Vec<OperatorSetup>, enemy: Enemy) -> Self {
+        let reader = Reader::with_squad(squad.clone());
+        let battle = Battle::new(enemy, setups.clone());
+        Self {
+            squad,
+            setups,
+            enemy,
+            reader,
+            battle,
+            last_frame: None,
+            last_operators: None,
+            away_since: None,
+            begun: false,
+            returning: None,
+            battles: 0,
+            refused: 0,
+        }
+    }
+
+    /// Takes one frame, captured at `seconds` on any steady clock, and
+    /// returns what it shows changing.
+    pub fn frame(&mut self, frame: &Frame, seconds: f64) -> Vec<BattleEvent> {
+        let mut step = self.last_frame.map_or(0.0, |t| (seconds - t).clamp(0.0, LONGEST_STEP));
+        self.last_frame = Some(seconds);
+        let operators = self.last_operators.is_none_or(|t| !(0.0..OPERATOR_STEP).contains(&(seconds - t)));
+        if operators {
+            self.last_operators = Some(seconds);
+        }
+        let mut events = self.reader.read_with(frame, operators);
+
+        let on_screen = |reader: &Reader| !matches!(reader.state(), None | Some(HudState::Absent));
+        let mut new_battle = false;
+        if on_screen(&self.reader) {
+            if self.away_since.take().is_some_and(|t| seconds - t >= NEW_BATTLE_AFTER) {
+                // A battle again after a long time without one. With
+                // operators on the field it may be the one from before:
+                // their bars will tell. With nobody on it there's nothing
+                // to tell by, and little to lose.
+                if self.reader.deployed().next().is_some() {
+                    self.returning = Some(0);
+                } else {
+                    new_battle = true;
+                }
+            }
+        } else if self.begun && self.away_since.is_none() {
+            self.away_since = Some(seconds);
+        }
+        // The field was read on this frame if the deploy bar was.
+        if let (Some(readings), true) = (self.returning, self.reader.bar().is_some()) {
+            let followed = self.reader.followed().next().is_some();
+            if followed && self.reader.in_sight() > 0 {
+                // Bars where the same operators' bars were: the same battle.
+                self.returning = None;
+            } else if readings + 1 >= SAME_BATTLE_READINGS {
+                self.returning = None;
+                // None of the bars followed before has shown: another
+                // battle. Where none were followed, the deploy bar tells:
+                // in a new battle every card is back in it.
+                new_battle = followed || self.reader.deployed().next().is_none();
+            } else {
+                self.returning = Some(readings + 1);
+            }
+        }
+        if new_battle {
+            // This frame is the first of the new battle.
+            self.start_over();
+            self.last_operators = Some(seconds);
+            events = self.reader.read_with(frame, true);
+            step = 0.0;
+        }
+        if on_screen(&self.reader) && !self.begun {
+            self.begun = true;
+            self.battles += 1;
+        }
+
+        // What a frame shows already held since the frame before: the
+        // changes go in first, then the time.
+        for event in &events {
+            if self.battle.apply(event.clone()).is_err() {
+                self.refused += 1;
+            }
+        }
+        self.battle.tick(step);
+        events
+    }
+
+    /// Forgets the battle so far: the next frames are a battle from its
+    /// start.
+    pub fn start_over(&mut self) {
+        self.reader = Reader::with_squad(self.squad.clone());
+        self.battle = Battle::new(self.enemy, self.setups.clone());
+        self.away_since = None;
+        self.begun = false;
+        self.returning = None;
+    }
+
+    /// Starts the numbers over by hand. With a battle on screen only the
+    /// numbers go back to zero: who is on the field and whose skill is on
+    /// stays known, and goes on counting. Between battles everything
+    /// starts afresh.
+    pub fn count_afresh(&mut self) {
+        if matches!(self.reader.state(), None | Some(HudState::Absent)) {
+            self.start_over();
+        } else {
+            self.battle.clear_numbers();
+        }
+    }
+
+    /// Counts the damage against another enemy from here on, in this battle
+    /// and the ones after it.
+    pub fn set_enemy(&mut self, enemy: Enemy) {
+        self.enemy = enemy;
+        if self.battle.apply(BattleEvent::EnemyChanged { enemy }).is_err() {
+            self.refused += 1;
+        }
+    }
+
+    /// The numbers for the overlay.
+    pub fn snapshot(&self) -> BattleSnapshot {
+        self.battle.snapshot()
+    }
+
+    pub fn battle(&self) -> &Battle {
+        &self.battle
+    }
+
+    pub fn reader(&self) -> &Reader {
+        &self.reader
+    }
+
+    /// What the screen shows, once it's been seen on two frames: `None`
+    /// before that.
+    pub fn screen(&self) -> Option<HudState> {
+        self.reader.state()
+    }
+
+    /// How many battles have shown on screen so far, this one included.
+    pub fn battles(&self) -> u32 {
+        self.battles
+    }
+
+    /// How many changes the tracker wouldn't take: there should be none.
+    pub fn refused(&self) -> u32 {
+        self.refused
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dps_core::AttackProfile;
+
+    use super::*;
+    use crate::testing::{avatar, battle_screen, squad, Bars, Hud, Spec};
+
+    /// Member "a" deals 100 a second, 300 with its skill on; "b" is never
+    /// placed.
+    fn setups() -> Vec<OperatorSetup> {
+        let hits = |atk: f64| AttackProfile { base_atk: atk, ..AttackProfile::default() };
+        vec![
+            OperatorSetup { id: "a".into(), normal: hits(100.0), skill: hits(300.0), ..OperatorSetup::default() },
+            OperatorSetup { id: "b".into(), normal: hits(50.0), skill: hits(50.0), ..OperatorSetup::default() },
+        ]
+    }
+
+    /// Shows drawn screens to a live session, `per_second` of them a second.
+    struct Player {
+        live: Live,
+        clock: f64,
+        per_second: usize,
+        events: Vec<String>,
+        avatars: [Vec<u8>; 3],
+    }
+
+    impl Player {
+        fn new(per_second: usize) -> Self {
+            let avatars = [avatar(1), avatar(2), avatar(3)];
+            let live = Live::new(squad(&[("a", &avatars[0]), ("b", &avatars[1])]), setups(), Enemy { def: 0.0, res: 0.0 });
+            Self { live, clock: 100.0, per_second, events: Vec::new(), avatars }
+        }
+
+        /// Shows one screen for `seconds`.
+        fn show(&mut self, hud: Hud, cards: &[Spec], bars: &[Bars], seconds: f64) {
+            let px = battle_screen(hud, cards, bars);
+            let frame = Frame::packed(1920, 1080, &px).unwrap();
+            for _ in 0..(seconds * self.per_second as f64).round() as usize {
+                self.clock += 1.0 / self.per_second as f64;
+                for event in self.live.frame(&frame, self.clock) {
+                    self.events.push(match event {
+                        BattleEvent::Deployed { op } => format!("deployed {op}"),
+                        BattleEvent::Retreated { op } => format!("retreated {op}"),
+                        BattleEvent::SkillStarted { op } => format!("skill on {op}"),
+                        BattleEvent::SkillEnded { op } => format!("skill off {op}"),
+                        BattleEvent::SpeedChanged { speed } => format!("speed {speed}"),
+                        other => format!("{other:?}"),
+                    });
+                }
+            }
+        }
+
+        /// A short battle: "a" is placed, uses its skill for about 2.4
+        /// seconds, and is retreated.
+        fn battle(&mut self) {
+            use Hud::{Running, Selecting};
+            use Spec::{Card, Cooldown};
+            let [a, b, s] = self.avatars.clone();
+            let all = [Card(&s, 3), Card(&b, 2), Card(&a, 1)];
+            let placed = [Card(&s, 3), Card(&b, 2)];
+            let cooling = [Card(&s, 3), Card(&b, 2), Cooldown(&a, 1)];
+            let other = (400, 300, false, 0.4);
+            let own = |running: bool, fill: f64| (800, 520, running, fill);
+            self.show(Running, &all, &[other], 0.8);
+            self.show(Selecting, &all, &[other], 0.3);
+            self.show(Running, &placed, &[other, own(false, 0.0)], 0.8);
+            self.show(Running, &placed, &[other, own(false, 1.0)], 0.4);
+            self.show(Selecting, &placed, &[other, own(false, 1.0)], 0.3);
+            self.show(Running, &placed, &[other, own(true, 1.0)], 0.4);
+            self.show(Running, &placed, &[other, own(true, 0.4)], 2.0);
+            self.show(Running, &placed, &[other, own(false, 0.0)], 0.4);
+            self.show(Selecting, &placed, &[other, own(false, 0.1)], 0.3);
+            self.show(Running, &cooling, &[other], 0.8);
+        }
+    }
+
+    const BATTLE: [&str; 10] = [
+        "speed 0.2",
+        "speed 1",
+        "deployed a",
+        "speed 0.2",
+        "speed 1",
+        "skill on a",
+        "skill off a",
+        "speed 0.2",
+        "speed 1",
+        "retreated a",
+    ];
+
+    #[test]
+    fn a_battle_adds_up() {
+        let mut player = Player::new(10);
+        player.battle();
+        assert_eq!(player.events, BATTLE);
+        assert_eq!((player.live.battles(), player.live.refused()), (1, 0));
+        let snapshot = player.live.snapshot();
+        let a = &snapshot.operators[0];
+        assert!(!a.deployed && !a.skill_active);
+        // The skill showed for 2.8 seconds; the first and last change each
+        // took a frame to be sure of.
+        assert!((a.time_skill - 2.4).abs() < 0.15, "{a:?}");
+        assert!(a.time_deployed > a.time_skill + 1.0, "{a:?}");
+        let expected = 100.0 * (a.time_deployed - a.time_skill) + 300.0 * a.time_skill;
+        assert!((a.total_damage - expected).abs() < 1e-6, "{a:?}");
+        assert_eq!(snapshot.operators[1].total_damage, 0.0);
+    }
+
+    #[test]
+    fn operators_are_read_ten_times_a_second_however_many_frames_come() {
+        let mut player = Player::new(30);
+        player.battle();
+        assert_eq!(player.events, BATTLE);
+        let a = &player.live.snapshot().operators[0];
+        assert!((a.time_skill - 2.4).abs() < 0.15, "{a:?}");
+    }
+
+    #[test]
+    fn a_new_battle_starts_the_numbers_over() {
+        let mut player = Player::new(10);
+        player.battle();
+        assert!(player.live.snapshot().operators[0].total_damage > 0.0);
+        // The results screen and the menus, then the next battle.
+        player.show(Hud::Away, &[], &[], NEW_BATTLE_AFTER + 2.0);
+        assert_eq!(player.live.battles(), 1);
+        assert!(player.live.snapshot().operators[0].total_damage > 0.0, "kept until the next battle shows");
+        player.events.clear();
+        player.battle();
+        assert_eq!(player.live.battles(), 2);
+        assert_eq!(player.events, BATTLE);
+        let a = &player.live.snapshot().operators[0];
+        assert!((a.time_skill - 2.4).abs() < 0.15, "{a:?}");
+    }
+
+    /// "a" placed and on the field with its bars showing, in a battle that
+    /// has run for a few seconds.
+    fn with_a_on_the_field(player: &mut Player) -> f64 {
+        let [a, b, s] = player.avatars.clone();
+        let all = [Spec::Card(&s, 3), Spec::Card(&b, 2), Spec::Card(&a, 1)];
+        let placed = [Spec::Card(&s, 3), Spec::Card(&b, 2)];
+        player.show(Hud::Running, &all, &[], 0.8);
+        player.show(Hud::Selecting, &all, &[], 0.3);
+        player.show(Hud::Running, &placed, &[OWN], 2.0);
+        let a = &player.live.snapshot().operators[0];
+        assert!(a.deployed && a.total_damage > 0.0, "{a:?}");
+        a.total_damage
+    }
+
+    /// Where "a" stands in these tests, its skill charging.
+    const OWN: Bars = (800, 520, false, 0.3);
+
+    #[test]
+    fn after_a_long_break_the_same_operators_bars_mean_the_same_battle() {
+        let mut player = Player::new(10);
+        let before = with_a_on_the_field(&mut player);
+        let [_, b, s] = player.avatars.clone();
+        let placed = [Spec::Card(&s, 3), Spec::Card(&b, 2)];
+        // The player looks at something else for a while, then comes back.
+        player.show(Hud::Away, &[], &[], NEW_BATTLE_AFTER + 5.0);
+        player.show(Hud::Running, &placed, &[OWN], 3.0);
+        assert_eq!(player.live.battles(), 1);
+        let a = &player.live.snapshot().operators[0];
+        assert!(a.deployed, "{a:?}");
+        // What was counted is kept, and the three seconds back are added.
+        assert!((a.total_damage - before - 300.0).abs() < 45.0, "{before} -> {a:?}");
+        assert_eq!(player.live.refused(), 0);
+    }
+
+    #[test]
+    fn after_a_long_break_a_field_without_them_means_a_new_battle() {
+        let mut player = Player::new(10);
+        with_a_on_the_field(&mut player);
+        let [a, b, s] = player.avatars.clone();
+        let all = [Spec::Card(&s, 3), Spec::Card(&b, 2), Spec::Card(&a, 1)];
+        // The stage ends with "a" still on the field; the next one starts.
+        player.show(Hud::Away, &[], &[], NEW_BATTLE_AFTER + 5.0);
+        player.show(Hud::Running, &all, &[], 0.5);
+        assert_eq!(player.live.battles(), 1, "not decided before the field was read a few times");
+        player.show(Hud::Running, &all, &[], 2.0);
+        assert_eq!(player.live.battles(), 2);
+        let snapshot = player.live.snapshot();
+        let a = &snapshot.operators[0];
+        assert!(!a.deployed && a.total_damage == 0.0 && a.time_deployed == 0.0, "{a:?}");
+        // The new battle's clock started when it was known to be new.
+        assert!(snapshot.game_time < 2.0, "{snapshot:?}");
+    }
+
+    #[test]
+    fn after_a_long_break_unfollowed_operators_are_told_by_their_cards() {
+        let avatars = [avatar(1), avatar(2), avatar(3)];
+        let [a, b, s] = &avatars;
+        let all = [Spec::Card(s, 3), Spec::Card(b, 2), Spec::Card(a, 1)];
+        let placed = [Spec::Card(s, 3), Spec::Card(b, 2)];
+        // "a" is placed but its bars never show, so nothing is followed.
+        let place = |player: &mut Player| {
+            player.show(Hud::Running, &all, &[], 0.8);
+            player.show(Hud::Selecting, &all, &[], 0.3);
+            player.show(Hud::Running, &placed, &[], 2.0);
+            assert!(player.live.snapshot().operators[0].deployed);
+            assert_eq!(player.live.reader().followed().count(), 0);
+            player.show(Hud::Away, &[], &[], NEW_BATTLE_AFTER + 5.0);
+        };
+        // Its card is still out of the bar: the same battle.
+        let mut player = Player::new(10);
+        place(&mut player);
+        player.show(Hud::Running, &placed, &[], 3.0);
+        assert_eq!(player.live.battles(), 1);
+        assert!(player.live.snapshot().operators[0].time_deployed > 4.0);
+        // Its card is back in the bar: a new one.
+        let mut player = Player::new(10);
+        place(&mut player);
+        player.show(Hud::Running, &all, &[], 3.0);
+        assert_eq!(player.live.battles(), 2);
+        assert_eq!(player.live.snapshot().operators[0].time_deployed, 0.0);
+    }
+
+    #[test]
+    fn counting_afresh_in_a_battle_keeps_who_is_on_the_field() {
+        let mut player = Player::new(10);
+        with_a_on_the_field(&mut player);
+        let [_, b, s] = player.avatars.clone();
+        let placed = [Spec::Card(&s, 3), Spec::Card(&b, 2)];
+        player.live.count_afresh();
+        let a = &player.live.snapshot().operators[0];
+        assert!(a.deployed && a.total_damage == 0.0 && a.time_deployed == 0.0, "{a:?}");
+        // It goes on counting, and its skill is still followed.
+        player.show(Hud::Running, &placed, &[(800, 520, true, 0.8)], 2.0);
+        let a = &player.live.snapshot().operators[0];
+        assert!(a.skill_active && a.total_damage > 300.0, "{a:?}");
+        assert_eq!((player.live.battles(), player.live.refused()), (1, 0));
+    }
+
+    #[test]
+    fn counting_afresh_between_battles_forgets_the_last_one() {
+        let mut player = Player::new(10);
+        with_a_on_the_field(&mut player);
+        player.show(Hud::Away, &[], &[], 2.0);
+        player.live.count_afresh();
+        let a = &player.live.snapshot().operators[0];
+        assert!(!a.deployed && a.total_damage == 0.0, "{a:?}");
+    }
+
+    #[test]
+    fn a_frame_takes_its_changes_before_its_time() {
+        // Five frames a second, so one frame's time is easy to see.
+        let mut player = Player::new(5);
+        with_a_on_the_field(&mut player);
+        let [_, b, s] = player.avatars.clone();
+        let placed = [Spec::Card(&s, 3), Spec::Card(&b, 2)];
+        let before = player.live.snapshot().operators[0].time_deployed;
+        // The battle goes off the screen. The first frame without it isn't
+        // sure yet and counts; from the second on the clock has stopped,
+        // that frame's own time included.
+        player.show(Hud::Away, &placed, &[OWN], 2.0);
+        let after = player.live.snapshot().operators[0].time_deployed;
+        assert!((after - before - 0.2).abs() < 1e-9, "{before} -> {after}");
+    }
+
+    #[test]
+    fn a_break_ends_when_the_battle_is_back() {
+        let mut player = Player::new(10);
+        let before = with_a_on_the_field(&mut player);
+        let [a, b, s] = player.avatars.clone();
+        let cooling = [Spec::Card(&s, 3), Spec::Card(&b, 2), Spec::Cooldown(&a, 1)];
+        // Four seconds off the screen, then more than NEW_BATTLE_AFTER of
+        // play in all: the break was over long ago, and "a" leaving the
+        // field doesn't make it a new battle.
+        player.show(Hud::Away, &[], &[], 4.0);
+        player.show(Hud::Running, &cooling, &[], NEW_BATTLE_AFTER);
+        assert_eq!(player.live.battles(), 1);
+        assert!(player.live.snapshot().operators[0].total_damage >= before);
+    }
+
+    #[test]
+    fn the_field_is_read_ten_times_a_second_at_thirty_frames() {
+        let mut player = Player::new(30);
+        let [a, b, s] = player.avatars.clone();
+        let all = [Spec::Card(&s, 3), Spec::Card(&b, 2), Spec::Card(&a, 1)];
+        let px = battle_screen(Hud::Running, &all, &[]);
+        let frame = Frame::packed(1920, 1080, &px).unwrap();
+        let mut readings = 0;
+        for _ in 0..90 {
+            player.clock += 1.0 / 30.0;
+            player.live.frame(&frame, player.clock);
+            readings += usize::from(player.live.reader().bar().is_some());
+        }
+        assert_eq!(readings, 30);
+    }
+
+    #[test]
+    fn a_short_break_belongs_to_the_battle() {
+        let mut player = Player::new(10);
+        player.battle();
+        let before = player.live.snapshot().operators[0].total_damage;
+        player.show(Hud::Away, &[], &[], 4.0);
+        let [a, b, s] = player.avatars.clone();
+        let cooling = [Spec::Card(&s, 3), Spec::Card(&b, 2), Spec::Cooldown(&a, 1)];
+        player.show(Hud::Running, &cooling, &[(400, 300, false, 0.4)], 1.0);
+        assert_eq!(player.live.battles(), 1);
+        assert_eq!(player.live.snapshot().operators[0].total_damage, before);
+    }
+
+    #[test]
+    fn another_enemy_counts_from_then_on_and_in_the_next_battle() {
+        let mut player = Player::new(10);
+        let [a, b, s] = player.avatars.clone();
+        let all = [Spec::Card(&s, 3), Spec::Card(&b, 2), Spec::Card(&a, 1)];
+        let placed = [Spec::Card(&s, 3), Spec::Card(&b, 2)];
+        let own = [(800, 520, false, 0.0)];
+        player.show(Hud::Running, &all, &[], 0.8);
+        player.show(Hud::Selecting, &all, &[], 0.3);
+        player.show(Hud::Running, &placed, &own, 1.0);
+        let before = player.live.snapshot().operators[0].clone();
+        assert!((before.live_dps - 100.0).abs() < 1e-9, "{before:?}");
+
+        // 100 a hit against 40 DEF leaves 60.
+        player.live.set_enemy(Enemy { def: 40.0, res: 0.0 });
+        player.show(Hud::Running, &placed, &own, 1.0);
+        let after = player.live.snapshot().operators[0].clone();
+        assert!((after.live_dps - 60.0).abs() < 1e-9, "{after:?}");
+        let gained = after.total_damage - before.total_damage;
+        assert!((gained - 60.0 * (after.time_deployed - before.time_deployed)).abs() < 1e-6, "{gained}");
+        assert_eq!(player.live.refused(), 0);
+
+        player.live.start_over();
+        assert_eq!(player.live.snapshot().enemy, Enemy { def: 40.0, res: 0.0 });
+    }
+
+    #[test]
+    fn a_long_gap_between_frames_isnt_all_counted() {
+        let mut player = Player::new(10);
+        let [a, b, s] = player.avatars.clone();
+        let all = [Spec::Card(&s, 3), Spec::Card(&b, 2), Spec::Card(&a, 1)];
+        let placed = [Spec::Card(&s, 3), Spec::Card(&b, 2)];
+        player.show(Hud::Running, &all, &[], 0.8);
+        player.show(Hud::Selecting, &all, &[], 0.3);
+        player.show(Hud::Running, &placed, &[(800, 520, false, 0.0)], 1.0);
+        let before = player.live.snapshot().operators[0].time_deployed;
+        // The capture stalls for a minute.
+        player.clock += 60.0;
+        player.show(Hud::Running, &placed, &[(800, 520, false, 0.0)], 0.1);
+        let after = player.live.snapshot().operators[0].time_deployed;
+        assert!(after - before <= LONGEST_STEP + 1e-9, "{before} -> {after}");
+        assert!(after - before >= LONGEST_STEP - 1e-9);
+    }
+}

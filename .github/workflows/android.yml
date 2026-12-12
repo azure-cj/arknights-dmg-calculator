@@ -9,6 +9,8 @@ on:
       - "apps/live-dps/**"
       - "crates/dps-core/**"
       - "crates/dps-data/**"
+      - "crates/dps-vision/**"
+      - "crates/dps-capture/**"
       - ".github/workflows/android.yml"
   workflow_dispatch:
 

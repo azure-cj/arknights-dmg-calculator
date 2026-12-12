@@ -1,0 +1,201 @@
+//! The panel that floats over the game on PC: a small see-through window
+//! that stays on top and lets every click through to the game under it.
+//! Its page (`ui/overlay.html`) listens to the same `live-update` events as
+//! the app's own window.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+
+use dps_capture::Place;
+use serde::Deserialize;
+use tauri::{AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
+
+/// The window's label; `capabilities/overlay.json` names it too.
+pub const LABEL: &str = "overlay";
+
+/// The window's size, in the pixels a page counts in. The page draws its
+/// panel at the top of it, as tall as the squad needs; the rest stays
+/// see-through.
+const WIDTH: f64 = 216.0;
+const HEIGHT: f64 = 400.0;
+
+/// How far in from the game's edge the panel sits, in screen pixels, and
+/// how far down, as a part of the game's height: below the buttons in the
+/// top corners.
+const IN: i32 = 10;
+const DOWN: f64 = 0.16;
+
+/// Which edge of the game the panel keeps to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    #[default]
+    Left,
+    Right,
+}
+
+#[derive(Default)]
+pub struct OverlayState {
+    side: Mutex<Side>,
+    /// How wide the window is in screen pixels.
+    width: Mutex<i32>,
+    /// Where the window was last put.
+    placed: Mutex<Option<(i32, i32)>>,
+    /// Held while the panel is being shown or taken away on request, so
+    /// that two requests can't each make a window.
+    changing: Mutex<()>,
+    /// The panel should be showing. A window that was still being made
+    /// when it stopped being wanted is taken away as soon as it's there.
+    wanted: AtomicBool,
+}
+
+/// Shows the panel at `side` of the game, or takes it away. It appears once
+/// the watch says where the game is. Must not be called from the main
+/// thread: making a window there hangs on Windows.
+pub fn set(app: &AppHandle, show: bool, side: Side) -> tauri::Result<()> {
+    let state = app.state::<OverlayState>();
+    let _one_at_a_time = state.changing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Ok(mut now) = state.side.lock() {
+        *now = side;
+    }
+    forget(app);
+    if show {
+        open(app)
+    } else {
+        close(app);
+        gone(app);
+        Ok(())
+    }
+}
+
+fn open(app: &AppHandle) -> tauri::Result<()> {
+    let state = app.state::<OverlayState>();
+    state.wanted.store(true, Ordering::SeqCst);
+    if app.get_webview_window(LABEL).is_some() {
+        return Ok(());
+    }
+    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("overlay.html".into()))
+        .title("Live DPS panel")
+        .inner_size(WIDTH, HEIGHT)
+        .transparent(true)
+        .decorations(false)
+        // A shadow would draw an outline around the see-through window.
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        // Showing it must not take the keyboard away from the game.
+        .focused(false)
+        .focusable(false)
+        .resizable(false)
+        .build()?;
+    // Once, here: changing it later re-shows the window, which can take
+    // the keyboard after all.
+    window.set_ignore_cursor_events(true)?;
+    // Measured here and not while following: asking a window anything waits
+    // for the main thread, which may itself be waiting for the watch to end.
+    let width = window.outer_size().map(|size| size.width as i32).unwrap_or(WIDTH as i32);
+    if let Ok(mut known) = state.width.lock() {
+        *known = width;
+    }
+    // The watch may have been stopped while the window was being made.
+    if !state.wanted.load(Ordering::SeqCst) {
+        let _ = window.destroy();
+        gone(app);
+    }
+    Ok(())
+}
+
+/// Takes the panel away, if it's there. Safe on any thread.
+pub fn close(app: &AppHandle) {
+    app.state::<OverlayState>().wanted.store(false, Ordering::SeqCst);
+    if let Some(window) = app.get_webview_window(LABEL) {
+        let _ = window.destroy();
+    }
+    forget(app);
+}
+
+/// Waits a moment for a window that was taken away to be really gone: until
+/// then its name can't be used for a new one. Not for the main thread,
+/// which is the one that takes it away.
+fn gone(app: &AppHandle) {
+    for _ in 0..100 {
+        if app.get_webview_window(LABEL).is_none() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The panel's window changed size, as it does when it moves to a screen
+/// with other scaling: `width` is its new width in screen pixels.
+pub fn resized(app: &AppHandle, width: u32) {
+    if let Ok(mut known) = app.state::<OverlayState>().width.lock() {
+        *known = width as i32;
+    }
+    forget(app);
+}
+
+/// Keeps the panel where it belongs over the game, whose picture is at
+/// `game` on the screen. Called with every update.
+pub fn follow(app: &AppHandle, game: Option<&Place>) {
+    let (Some(game), Some(window)) = (game, app.get_webview_window(LABEL)) else {
+        return;
+    };
+    let state = app.state::<OverlayState>();
+    let side = state.side.lock().map(|side| *side).unwrap_or_default();
+    let width = state.width.lock().map(|width| *width).unwrap_or(WIDTH as i32);
+    let at = position(game, side, width);
+    let Ok(mut placed) = state.placed.lock() else { return };
+    if *placed != Some(at) && window.set_position(PhysicalPosition::new(at.0, at.1)).is_ok() {
+        *placed = Some(at);
+    }
+}
+
+/// Where a panel `width` screen pixels wide goes over the game.
+fn position(game: &Place, side: Side, width: i32) -> (i32, i32) {
+    let x = match side {
+        Side::Left => game.x + IN,
+        // Not past the game's left edge, however narrow the game is.
+        Side::Right => (game.x + game.width as i32 - IN - width).max(game.x),
+    };
+    (x, game.y + (game.height as f64 * DOWN).round() as i32)
+}
+
+/// The next update puts the panel in place again.
+fn forget(app: &AppHandle) {
+    if let Ok(mut placed) = app.state::<OverlayState>().placed.lock() {
+        *placed = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GAME: Place = Place { x: 100, y: 50, width: 1280, height: 720, front: true };
+
+    #[test]
+    fn the_panel_sits_inside_the_games_left_edge_below_the_corner_buttons() {
+        assert_eq!(position(&GAME, Side::Left, 216), (110, 165));
+    }
+
+    #[test]
+    fn on_the_right_it_ends_inside_the_right_edge() {
+        let (x, y) = position(&GAME, Side::Right, 216);
+        assert_eq!((x + 216, y), (100 + 1280 - 10, 165));
+    }
+
+    #[test]
+    fn a_game_narrower_than_the_panel_keeps_it_at_its_left_edge() {
+        let narrow = Place { width: 150, ..GAME };
+        assert_eq!(position(&narrow, Side::Right, 216).0, 100);
+    }
+
+    #[test]
+    fn it_follows_a_game_on_a_screen_to_the_left() {
+        let left = Place { x: -1920, y: -30, ..GAME };
+        assert_eq!(position(&left, Side::Left, 216), (-1910, 85));
+    }
+}

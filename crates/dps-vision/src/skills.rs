@@ -27,6 +27,7 @@
 
 use crate::deploys::Change;
 use crate::field::{FieldBar, SkillBar, BAR_WIDTH};
+use crate::frame::Rect;
 
 /// Readings in a row bars must show on, in one place, before they count.
 /// The view swings back for a moment after an operator is placed or
@@ -66,6 +67,10 @@ const STALE: u64 = 30;
 
 /// How many of the latest times the screen came back are remembered.
 const REMEMBERED: usize = 64;
+
+/// Two game pictures whose width-to-height ratios differ by no more than
+/// this part have the same shape: one is the other, resized.
+const SAME_SHAPE: f64 = 0.01;
 
 /// A charging skill bar at least this full is ready, or about to be.
 const FULL: f64 = 0.9;
@@ -177,6 +182,38 @@ impl Skills {
     /// bars are in the frame.
     pub fn followed(&self) -> impl Iterator<Item = (usize, (usize, usize))> + '_ {
         self.stations.iter().filter_map(|s| Some((s.member?, (s.x as usize, s.y as usize))))
+    }
+
+    /// How many of the followed members' bars showed on the last reading.
+    pub fn in_sight(&self) -> usize {
+        self.stations.iter().filter(|s| s.member.is_some() && s.last_seen == self.reading).count()
+    }
+
+    /// The game's picture went from `from` to `to` in the frame: its window
+    /// was resized. Bars are known by where they are, so their places move
+    /// along. If the picture changed its shape too, the game lays the field
+    /// out anew and nothing can be followed across: skills that were on are
+    /// reported ended, and the bars are learned again from the next reading.
+    pub fn moved(&mut self, from: Rect, to: Rect) -> Vec<SkillChange> {
+        let shape = |r: Rect| r.w as f64 / r.h.max(1) as f64;
+        if (shape(from) - shape(to)).abs() <= SAME_SHAPE * shape(from) {
+            let by = to.h as f64 / from.h.max(1) as f64;
+            let place = |s: &mut Station| {
+                s.x = to.x as f64 + (s.x - from.x as f64) * by;
+                s.y = to.y as f64 + (s.y - from.y as f64) * by;
+            };
+            for station in &mut self.stations {
+                place(station);
+                if let Some(held) = &mut station.held {
+                    place(held);
+                }
+            }
+            return Vec::new();
+        }
+        let ended = self.stations.iter().filter(|s| s.skill.active).filter_map(|s| s.member).map(SkillChange::Ended).collect();
+        self.stations.clear();
+        self.waiting.clear();
+        ended
     }
 
     /// Notes that the field can't be read on this frame: the screen is
@@ -855,5 +892,56 @@ mod tests {
         skills.update(&[other, newcomer], &both, &[0], 1.0);
         show(&mut skills, &[other, newcomer], 2);
         assert_eq!(followed(&skills), vec![1]);
+    }
+
+    #[test]
+    fn followed_bars_in_sight_are_counted() {
+        let mut skills = Skills::new();
+        let other = started(&mut skills);
+        assert_eq!(skills.in_sight(), 0, "bars of no one in the squad don't count");
+        let (own, _) = place(&mut skills, other, Charging(0.2));
+        assert_eq!(followed(&skills), [0]);
+        assert_eq!(skills.in_sight(), 1);
+        // Its bars are gone from view on the next reading.
+        show(&mut skills, &[other], 1);
+        assert_eq!((followed(&skills), skills.in_sight()), (vec![0], 0));
+        show(&mut skills, &[other, own], 1);
+        assert_eq!(skills.in_sight(), 1);
+    }
+
+    #[test]
+    fn bars_are_followed_through_a_resized_picture() {
+        let mut skills = Skills::new();
+        let other = started(&mut skills);
+        let (_, out) = place(&mut skills, other, Charging(1.0));
+        assert!(out.is_empty());
+        // The window goes from 1920x1080 to 1280x720, with a bar of 12 black
+        // rows above the game: everything is two thirds the size.
+        let (from, to) = (Rect { x: 0, y: 0, w: 1920, h: 1080 }, Rect { x: 0, y: 12, w: 1280, h: 720 });
+        assert!(skills.moved(from, to).is_empty());
+        assert_eq!(followed(&skills), [0]);
+        let small = |skill| [bars(67, 79, 1.0, Charging(0.4)), bars(200, 145, 1.0, skill)];
+        let seen = |skills: &mut Skills, skill, readings| -> Vec<SkillChange> {
+            (0..readings).flat_map(|_| skills.update(&small(skill), &[], &[], 2.0 / 3.0)).collect()
+        };
+        // The same operator at its new place: its skill is still followed.
+        assert_eq!(seen(&mut skills, orange(bars(0, 0, 1.0, Unclear)).skill, 3), [Started(0)]);
+        assert_eq!(skills.in_sight(), 1);
+        assert_eq!(seen(&mut skills, Charging(0.0), 3), [Ended(0)]);
+    }
+
+    #[test]
+    fn a_picture_that_changes_shape_ends_what_was_followed() {
+        let mut skills = Skills::new();
+        let other = started(&mut skills);
+        let (own, _) = place(&mut skills, other, Charging(1.0));
+        assert_eq!(show(&mut skills, &[other, orange(own)], 3), [Started(0)]);
+        // From 16:9 to 4:3: the game lays the field out anew.
+        let (from, to) = (Rect { x: 0, y: 0, w: 1920, h: 1080 }, Rect { x: 0, y: 0, w: 1440, h: 1080 });
+        assert_eq!(skills.moved(from, to), [Ended(0)], "the skill can't be watched any more");
+        assert!(followed(&skills).is_empty());
+        // Whatever shows afterwards is nobody's, and nothing is reported.
+        assert!(show(&mut skills, &[bars(500, 300, 1.0, Active(0.5))], 5).is_empty());
+        assert_eq!(skills.in_sight(), 0);
     }
 }

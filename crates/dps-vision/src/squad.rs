@@ -30,19 +30,21 @@ pub const MATCH: f64 = 0.8;
 /// How far the best squad member must be ahead of the next best.
 pub const MARGIN: f64 = 0.08;
 
+#[derive(Clone)]
 struct Template {
     cells: Vec<[f32; 3]>,
     /// Cells the avatar covers fully; its transparent background is left out.
     valid: Vec<bool>,
 }
 
+#[derive(Clone)]
 struct Member {
     id: String,
     templates: Vec<Template>,
 }
 
 /// The squad's operators with their avatars, ready to compare with cards.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Squad {
     members: Vec<Member>,
 }
