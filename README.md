@@ -59,7 +59,7 @@ a fix there reaches both.
 | Screen reader, operators: placed and leaving the field, from the deploy bar | ✅ checked on 3 recordings |
 | Screen reader, skills starting and ending, from the bars under each operator | ✅ checked on 2 recordings |
 | Live mode on PC: watches the game's window, with the numbers in the app and in a panel over the game | ✅ checked by playing a recording in a window |
-| Live mode on Android: reads the phone's screen, with a panel floating over the game | 🧪 written, not tried on a phone yet |
+| Live mode on Android: reads the phone's screen, with a panel floating over the game | 🧪 tried on one phone, before skill-only damage and enemy picking |
 
 ## Phone app
 
@@ -68,8 +68,8 @@ the engine crates ([workflow](.github/workflows/android.yml)), so no Android
 Studio is needed. The APK goes to the **android-latest** pre-release.
 What that page says and its pictures are in `.github/release`.
 
-1. On the phone, sign in to GitHub in the browser and open the repository's
-   Releases page, then **Live DPS for Android (test build)**.
+1. On the phone, open the repository's Releases page in the browser, then
+   **Live DPS for Android (test build)**.
 2. Download `LiveDPS.apk` and open it. Android asks once to allow installs
    from the browser.
 3. On first launch the app downloads the game data (about 4 MB) from
@@ -80,10 +80,16 @@ When an update reads more from the game data (talents did), the app asks to
 download it again on start. The squad is kept.
 
 The APK is for 64-bit ARM phones (almost every phone from the last several
-years). It's signed with the development key in
-`apps/live-dps/signing/dev.p12` (password `android`), so new builds install
-over old ones. That key is public, so use a private key before publishing
-the app anywhere.
+years). It's signed with a private key, so new builds install over old ones
+and only this repository can make an update. The key is the repository secret
+`ANDROID_SIGNING_KEY`: a PKCS12 file in base64, with the alias `livedps` and
+the password `android`. The workflow checks every APK for its fingerprint:
+
+    1e0cb6a86aad168adafc280b30deb4a4a38702be0a1ad0846fa5b7759827903c
+
+Builds up to commit `3b5181b` were signed with a development key that was
+public. Those have to be uninstalled once before a newer one installs, and
+that key shouldn't be trusted any more.
 
 To run the same app on Windows: `cd apps/live-dps`, `npm install`, then
 `npx tauri dev`.

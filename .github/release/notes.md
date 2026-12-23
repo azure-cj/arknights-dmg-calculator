@@ -4,7 +4,7 @@
   <br>
   <a href="https://github.com/@REPO@/releases/download/android-latest/LiveDPS.apk"><img src="https://github.com/@REPO@/blob/@SHA@/.github/release/button.png?raw=true" alt="Download for Android" width="300"></a>
   <br>
-  <sub>Android 7 or newer, 64-bit · @SIZE@ · stay signed in to GitHub to download</sub>
+  <sub>Android 7 or newer, 64-bit · @SIZE@ · no GitHub account needed</sub>
 </p>
 
 Live DPS reads your screen while you play Arknights, sees who is on the field and whose skill is on, and shows their estimated skill damage in a small panel over the game. Your taps go through the panel. The pictures are read on your phone and never sent anywhere.
@@ -19,6 +19,7 @@ Live DPS reads your screen while you play Arknights, sees who is on the field an
 
 1. Tap **Download for Android** above, then open the file.
 2. If Android asks, allow installs from your browser and tap **Install**. Updates install over the old version.
+   - **It won't install over your old version?** The app got a new signing key on December 23, 2026. Uninstall the old version once, install this one, and add your squad again. Later updates install normally.
 3. Open the app and download the game data. It's about 4 MB, and only needed the first time.
 
 ## Use it in a stage

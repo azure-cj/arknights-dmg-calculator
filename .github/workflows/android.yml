@@ -68,10 +68,23 @@ jobs:
       - name: Build the APK (64-bit ARM phones)
         run: npx tauri android build --apk --target aarch64
 
-      # Signed with the development key in signing/, so each new build installs
-      # over the last one. Not meant for store releases.
+      # Signed with a private key, so each new build installs over the last one
+      # and nobody else can make an update. The secret is the PKCS12 file in
+      # base64. Its password only satisfies the format: the file is what's kept
+      # secret. CERTIFICATE is the key's public fingerprint: a build signed
+      # with anything else stops here and isn't published.
       - name: Sign the APK
+        env:
+          SIGNING_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
+          CERTIFICATE: 1e0cb6a86aad168adafc280b30deb4a4a38702be0a1ad0846fa5b7759827903c
         run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "The secret ANDROID_SIGNING_KEY is missing from the repository's settings."
+            exit 1
+          fi
+          KEY="$RUNNER_TEMP/signing.p12"
+          trap 'rm -f "$KEY"' EXIT
+          (umask 077 && printf '%s' "$SIGNING_KEY" | base64 -d > "$KEY")
           BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
           UNSIGNED=$(find src-tauri/gen/android -name '*release-unsigned.apk' | head -1)
           if [ -z "$UNSIGNED" ]; then
@@ -82,10 +95,14 @@ jobs:
           echo "Signing $UNSIGNED with $BUILD_TOOLS"
           "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED" aligned.apk
           "$BUILD_TOOLS/apksigner" sign \
-            --ks signing/dev.p12 --ks-type PKCS12 --ks-pass pass:android \
+            --ks "$KEY" --ks-type PKCS12 --ks-pass pass:android \
             --ks-key-alias livedps --key-pass pass:android \
             --out LiveDPS.apk aligned.apk
-          "$BUILD_TOOLS/apksigner" verify --print-certs LiveDPS.apk
+          "$BUILD_TOOLS/apksigner" verify --print-certs LiveDPS.apk | tee certificate.txt
+          if ! grep -qi "certificate SHA-256 digest: $CERTIFICATE" certificate.txt; then
+            echo "The APK isn't signed with the expected key."
+            exit 1
+          fi
           ls -l LiveDPS.apk
 
       # Uploaded unzipped, so it downloads from the run page as LiveDPS.apk.
