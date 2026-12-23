@@ -62,9 +62,10 @@ a fix there reaches both.
 GitHub builds the Android app on every push that touches `apps/live-dps` or
 the engine crates ([workflow](.github/workflows/android.yml)), so no Android
 Studio is needed. The APK goes to the **android-latest** pre-release.
+What that page says and its pictures are in `.github/release`.
 
 1. On the phone, sign in to GitHub in the browser and open the repository's
-   Releases page, then **Android test build (latest)**.
+   Releases page, then **Live DPS for Android (test build)**.
 2. Download `LiveDPS.apk` and open it. Android asks once to allow installs
    from the browser.
 3. On first launch the app downloads the game data (about 2.5 MB) from

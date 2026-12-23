@@ -1,0 +1,43 @@
+<img src="https://github.com/@REPO@/blob/@SHA@/.github/release/banner.png?raw=true" alt="Live DPS: see each operator's damage while you play the stage" width="100%">
+
+<p align="center">
+  <br>
+  <a href="https://github.com/@REPO@/releases/download/android-latest/LiveDPS.apk"><img src="https://github.com/@REPO@/blob/@SHA@/.github/release/button.png?raw=true" alt="Download for Android" width="300"></a>
+  <br>
+  <sub>Android 7 or newer, 64-bit · @SIZE@ · stay signed in to GitHub to download</sub>
+</p>
+
+Live DPS reads your screen while you play Arknights, sees who is on the field and whose skill is on, and shows their estimated damage in a small panel over the game. Your taps go through the panel. The pictures are read on your phone and never sent anywhere.
+
+<p align="center">
+  <img src="https://github.com/@REPO@/blob/@SHA@/.github/release/screens.png?raw=true" alt="The app's two main screens: your squad, and the live numbers during a battle" width="520">
+  <br>
+  <sub>Example numbers</sub>
+</p>
+
+## Install
+
+1. Tap **Download for Android** above, then open the file.
+2. If Android asks, allow installs from your browser and tap **Install**. Updates install over the old version.
+3. Open the app and download the game data. It's about 2.5 MB, and only needed the first time.
+
+## Use it in a stage
+
+1. Add the operators you're bringing, and set their builds.
+2. Tap **Start live**. The first time, allow "Display over other apps" and notifications. Android asks about screen sharing every time.
+3. Open Arknights and start the stage. The panel appears at the left edge.
+
+<details>
+<summary><b>Something not working?</b></summary>
+<br>
+
+- **"Display over other apps" is greyed out:** open Settings > Apps > Live DPS, tap the three dots and choose "Allow restricted settings".
+- **It stopped when the phone locked:** newer Android versions end screen sharing then. Tap **Start live** again.
+- **A skill isn't counted:** the panel may be covering that operator's health bar. Move it to the other side in the app.
+
+</details>
+
+> [!NOTE]
+> This is a test build, and live mode on phones is new. The numbers are estimates worked out from the game's data, because Arknights doesn't show damage.
+
+<sub>Latest change: @CHANGE@ (<a href="https://github.com/@REPO@/commit/@SHA@">@SHORT@</a>). Fan project, not affiliated with Hypergryph or Yostar.</sub>

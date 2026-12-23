@@ -11,6 +11,7 @@ on:
       - "crates/dps-data/**"
       - "crates/dps-vision/**"
       - "crates/dps-capture/**"
+      - ".github/release/**"
       - ".github/workflows/android.yml"
   workflow_dispatch:
 
@@ -98,10 +99,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release delete android-latest --cleanup-tag --yes || true
-          gh release create android-latest LiveDPS.apk \
-            --prerelease \
-            --target "$GITHUB_SHA" \
-            --title "Android test build (latest)" \
-            --notes "Built from ${GITHUB_SHA::7}. On your phone, open this page signed in to GitHub, download LiveDPS.apk and open it. Android asks once to allow installs from your browser."
+          bash ../../.github/release/publish.sh LiveDPS.apk
           echo "APK: https://github.com/${GITHUB_REPOSITORY}/releases/tag/android-latest" >> "$GITHUB_STEP_SUMMARY"
