@@ -1,10 +1,11 @@
-//! Watches the game live on PC.
+//! Watches the game live, on PC and on a phone.
 //!
 //! [`window::list`] names the windows on screen and [`window::open`] takes
 //! pictures of one: an emulator's, or scrcpy's showing a phone. [`watch::run`]
 //! feeds those pictures to the screen reader's live session
 //! ([`dps_vision::Live`]) and hands out the numbers for the overlay a few
-//! times a second. [`Picture`] decodes the avatars the reader recognises
+//! times a second. On Android the system hands the screen's pictures to the
+//! app, which puts them into a [`fed::feed`]. [`Picture`] decodes the avatars the reader recognises
 //! the operators by.
 //!
 //! ```no_run
@@ -28,6 +29,7 @@
 //! .expect("watched until the window closed");
 //! ```
 
+pub mod fed;
 pub mod picture;
 pub mod source;
 pub mod watch;

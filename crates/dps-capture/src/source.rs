@@ -62,6 +62,8 @@ pub struct WindowInfo {
 pub enum CaptureError {
     /// The window was closed.
     Closed,
+    /// The device stopped sharing its screen.
+    Ended,
     /// Windows can't be watched on this system.
     Unsupported(String),
     Failed(String),
@@ -71,6 +73,7 @@ impl fmt::Display for CaptureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Closed => write!(f, "the game window was closed"),
+            Self::Ended => write!(f, "screen sharing was turned off"),
             Self::Unsupported(why) => write!(f, "this system can't watch a window: {why}"),
             Self::Failed(why) => write!(f, "watching the window failed: {why}"),
         }

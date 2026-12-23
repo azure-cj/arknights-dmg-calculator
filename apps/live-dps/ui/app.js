@@ -253,7 +253,7 @@ function showHome() {
     });
   }
   $('#add').addEventListener('click', openSearch);
-  $('#live')?.addEventListener('click', openWindows);
+  $('#live')?.addEventListener('click', wholeScreen ? () => startLive(0) : openWindows);
   renderSquad();
 }
 
@@ -263,15 +263,19 @@ function liveCard() {
   if (!canLive) {
     return `
     <section class="card" aria-labelledby="overlay-title">
-      <span class="soon">Coming next</span>
+      <span class="soon">Not here yet</span>
       <h2 id="overlay-title">Live overlay</h2>
-      <p>Counting damage while you play works in the PC app so far. On this device it comes next. For now, set up your squad and compare their damage.</p>
+      <p>Counting damage while you play works on Android and Windows so far, not on this device. You can still set up your squad and compare their damage.</p>
     </section>`;
   }
   return `
     <section class="card" aria-labelledby="overlay-title">
       <h2 id="overlay-title">Live</h2>
-      <p>Watches the game's window and counts each operator's damage as the battle goes. Open the game first: an emulator, or scrcpy showing your phone.</p>
+      <p>${
+        wholeScreen
+          ? "Reads the screen while you play and counts each operator's damage as the battle goes. Android asks you to share the screen; nothing leaves this phone. Then open the game and start a stage."
+          : "Watches the game's window and counts each operator's damage as the battle goes. Open the game first: an emulator, or scrcpy showing your phone."
+      }</p>
       <button class="btn primary" id="live" type="button" disabled>Start live</button>
       <p class="error" id="live-note"${liveNote ? '' : ' hidden'}>${esc(liveNote)}</p>
     </section>`;
@@ -672,7 +676,8 @@ function setElite(op, b, elite) {
 // its operators too small to read reliably.
 const SMALL_GAME = 0.6;
 
-let canLive = false; // this device can watch the game's window
+let canLive = false; // this device has live mode
+let wholeScreen = false; // it reads the whole screen, so there's no window to pick
 let live = null; // while a watch runs: { stops, rows, unseen, shown }
 let liveNote = ''; // why the last watch ended, for the home screen
 
@@ -688,6 +693,8 @@ function windowLine(w) {
 }
 
 async function openWindows() {
+  // A start is still under way: picking another window would do nothing.
+  if (live) return;
   const sheet = openSheet(`
     <div class="sheet-head">
       <h2 class="grow">Pick the game's window</h2>
@@ -723,11 +730,12 @@ async function openWindows() {
 async function startLive(windowId) {
   // One start at a time: a second would begin a second watch.
   if (live) return;
-  const buttons = $$('#windows button');
-  const error = $('#windows-error');
+  const buttons = wholeScreen ? [$('#live')] : $$('#windows button');
+  const error = wholeScreen ? $('#live-note') : $('#windows-error');
   for (const node of buttons) node.disabled = true;
   if (error) error.hidden = true;
   // Listening comes first, so nothing the watch says right away is missed.
+  liveNote = '';
   const mine = { stops: [], rows: null, unseen: [], shown: false, last: null };
   live = mine;
   try {
@@ -737,7 +745,8 @@ async function startLive(windowId) {
         mine.last = event.payload;
         if (mine.shown) renderLive(event.payload);
       }),
-      // Sent only when the watch ends by itself: its window was closed.
+      // Sent only when the watch ends by itself: its window was closed, or
+      // the phone stopped sharing its screen.
       listen('live-stopped', (event) => {
         if (live === mine) leaveLive(event.payload.reason);
       }),
@@ -849,10 +858,17 @@ const LIVE_STATES = {
   hidden: { tag: 'Hidden', hint: "No pictures are coming from the game's window. If it's minimised or hidden, bring it back." },
 };
 
+// Where the screen itself is read, some hints are different.
+const PHONE_HINTS = {
+  looking: 'Reading the screen. Open the game and start a stage.',
+  hidden: 'No pictures are coming from the screen. Go back to the game to carry on.',
+};
+
 function renderLive(update) {
   if (!$('#live-rows')) return;
   const battle = update.battle;
-  const state = LIVE_STATES[update.screen] || LIVE_STATES.looking;
+  const state = { ...(LIVE_STATES[update.screen] || LIVE_STATES.looking) };
+  if (wholeScreen && PHONE_HINTS[update.screen]) state.hint = PHONE_HINTS[update.screen];
   const tag = $('#live-state');
   tag.textContent = update.screen === 'battle' ? `${battle.speed}×` : state.tag;
   tag.classList.toggle('on', update.screen === 'battle');
@@ -938,6 +954,7 @@ async function boot() {
   try {
     const status = await invoke('status');
     canLive = Boolean(status.live);
+    wholeScreen = Boolean(status.whole_screen);
     // A page that was reloaded knows nothing of a watch it started before:
     // it's ended here, or it would run on with nothing to stop it.
     if (canLive) await invoke('live_stop').catch(() => {});

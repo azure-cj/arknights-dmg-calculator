@@ -1,7 +1,8 @@
 //! Live DPS for Android and PC: pick a squad and their builds, set the enemy,
-//! and see each operator's DPS from the shared engine. On PC, live mode
-//! watches the game's window and counts the damage as the battle goes
-//! (`live`), with a panel floating over the game (`overlay`).
+//! and see each operator's DPS from the shared engine. Live mode
+//! watches the game and counts the damage as the battle goes (`live`), with a
+//! panel floating over it: on PC from the game's window (`overlay`), on
+//! Android from the phone's screen (`screen`, `panel`).
 //!
 //! Game data and operator avatars are downloaded onto the device on first use;
 //! none of it ships inside the app.
@@ -11,7 +12,11 @@ mod data;
 mod live;
 #[cfg(windows)]
 mod overlay;
+#[cfg(any(target_os = "android", test))]
+mod panel;
 mod report;
+#[cfg(target_os = "android")]
+mod screen;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -56,8 +61,10 @@ struct Status {
     outdated: bool,
     server: String,
     operators: usize,
-    /// Live mode works on this device: the game's window can be watched.
+    /// Live mode works on this device.
     live: bool,
+    /// It reads the whole screen: there's no window to pick.
+    whole_screen: bool,
 }
 
 fn status_of(state: &AppState) -> Status {
@@ -70,7 +77,8 @@ fn status_of(state: &AppState) -> Status {
         outdated: state.outdated && !ready,
         server: data::SERVER.into(),
         operators,
-        live: dps_capture::window::SUPPORTED,
+        live: dps_capture::window::SUPPORTED || cfg!(target_os = "android"),
+        whole_screen: cfg!(target_os = "android"),
     }
 }
 
@@ -139,7 +147,10 @@ async fn avatar(app: AppHandle, id: String, elite: u8) -> Result<Option<String>,
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_live_screen::init());
+    builder
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;

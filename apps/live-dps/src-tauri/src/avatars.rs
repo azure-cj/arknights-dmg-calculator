@@ -76,9 +76,14 @@ fn fetch(folder: &Path, id: &str, name: &str, has_e2: bool) -> Result<(), String
         let dest = folder.join(kind.file_name(id));
         let part = dest.with_extension(format!("{}.part", DOWNLOADS.fetch_add(1, Ordering::Relaxed)));
         let mut file = File::create(&part).map_err(|e| format!("can't write {}: {e}", part.display()))?;
-        io::copy(&mut response.into_reader(), &mut file).map_err(|e| format!("downloading {url}: {e}"))?;
+        let copied = io::copy(&mut response.into_reader(), &mut file).map_err(|e| format!("downloading {url}: {e}"));
         drop(file);
-        fs::rename(&part, &dest).map_err(|e| format!("can't write {}: {e}", dest.display()))?;
+        let saved = copied.and_then(|_| fs::rename(&part, &dest).map_err(|e| format!("can't write {}: {e}", dest.display())));
+        if saved.is_err() {
+            // Nothing picks an unfinished file up again.
+            let _ = fs::remove_file(&part);
+        }
+        saved?;
     }
     Ok(())
 }

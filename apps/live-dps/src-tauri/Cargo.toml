@@ -27,11 +27,23 @@ dps-data = { path = "../../../crates/dps-data" }
 dps-vision = { path = "../../../crates/dps-vision" }
 dps-capture = { path = "../../../crates/dps-capture" }
 
+# Screen capture and the panel over the game on Android, in Kotlin.
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-live-screen = { path = "../screen-plugin" }
+jni = "0.21"
+
 # The screen reader has to keep up with the game in a debug build too.
 [profile.dev.package.dps-vision]
 opt-level = 3
 
 [profile.dev.package.dps-capture]
+opt-level = 3
+
+# Everything else is built small; the reader fast. It runs 30 times a second.
+[profile.release.package.dps-vision]
+opt-level = 3
+
+[profile.release.package.dps-capture]
 opt-level = 3
 
 [profile.release]

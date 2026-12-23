@@ -1,13 +1,15 @@
-//! Live mode on PC: watches the game's window and sends the battle's
-//! numbers to the page, and to the panel floating over the game, as it goes.
+//! Live mode: watches the game's window on PC, or the phone's screen on
+//! Android, and sends the battle's numbers to the page, and to the panel
+//! floating over the game, as it goes.
 //!
 //! The page starts a watch with the squad it has saved. A thread of its own
-//! then takes pictures of the window, reads them, and sends a `live-update`
+//! then takes pictures of it, reads them, and sends a `live-update`
 //! event a few times a second, until the page stops it. If the watch ends
-//! by itself (the window was closed), it says so with `live-stopped`.
+//! by itself (the window was closed, or the phone stopped sharing its
+//! screen), it says so with `live-stopped`.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -33,6 +35,9 @@ pub struct LiveState {
     watch: Mutex<Option<Running>>,
     /// Held for the whole of a start, so that two can't each begin a watch.
     starting: Mutex<()>,
+    /// How many times a stop was asked for: a start that sees one arrive
+    /// while it's under way gives up.
+    stops: AtomicU64,
 }
 
 struct Running {
@@ -68,7 +73,8 @@ pub fn live_windows() -> Vec<WindowInfo> {
 }
 
 /// Starts watching the window `window` (an id from [`live_windows`]) with
-/// this squad, in place of any watch already running.
+/// this squad, in place of any watch already running. On Android there's no
+/// window to choose: the player is asked to share the screen.
 #[tauri::command]
 pub async fn live_start(app: AppHandle, window: u64, squad: Vec<Member>, enemy: Enemy, panel: Panel) -> Result<Started, String> {
     tauri::async_runtime::spawn_blocking(move || start(&app, window, squad, enemy, panel)).await.map_err(|e| e.to_string())?
@@ -90,20 +96,41 @@ pub fn live_new_battle(state: State<'_, LiveState>) {
     }
 }
 
-/// What the page chooses about the panel over the game. Only PC has one.
+/// What the page chooses about the panel over the game.
 #[derive(Clone, Copy, Deserialize)]
 pub struct Panel {
     show: bool,
-    #[cfg(windows)]
     #[serde(default)]
-    side: crate::overlay::Side,
+    side: Side,
+}
+
+/// Which edge of the game the panel keeps to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    #[default]
+    Left,
+    Right,
 }
 
 /// Shows, hides or moves the panel over the game while a watch runs.
 #[tauri::command]
 pub async fn live_panel(app: AppHandle, panel: Panel) -> Result<(), String> {
-    let watching = app.state::<LiveState>().watch.lock().map(|watch| watch.is_some()).unwrap_or(false);
-    set_panel(&app, panel, watching)
+    set_panel(&app, panel, watching(&app))?;
+    // The watch may have ended by itself meanwhile, taking the panel away
+    // before it was made.
+    #[cfg(windows)]
+    if !watching(&app) {
+        crate::overlay::close(&app);
+    }
+    Ok(())
+}
+
+/// A watch is stored and hasn't ended.
+fn watching(app: &AppHandle) -> bool {
+    let state = app.state::<LiveState>();
+    let watch = state.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    watch.as_ref().is_some_and(|running| !running.stop.load(Ordering::Relaxed))
 }
 
 #[cfg(windows)]
@@ -111,9 +138,15 @@ fn set_panel(app: &AppHandle, panel: Panel, watching: bool) -> Result<(), String
     crate::overlay::set(app, panel.show && watching, panel.side).map_err(|e| format!("the panel couldn't be shown: {e}"))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
 fn set_panel(_: &AppHandle, panel: Panel, _: bool) -> Result<(), String> {
-    let _ = panel.show;
+    crate::screen::set_panel(panel.show, panel.side == Side::Right);
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
+fn set_panel(_: &AppHandle, panel: Panel, _: bool) -> Result<(), String> {
+    let _ = (panel.show, panel.side);
     Ok(())
 }
 
@@ -121,7 +154,17 @@ fn start(app: &AppHandle, id: u64, squad: Vec<Member>, enemy: Enemy, panel: Pane
     let state = app.state::<LiveState>();
     let _one_at_a_time = state.starting.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     stop(app);
+    let stops = state.stops.load(Ordering::SeqCst);
     let (live, unseen) = prepare(&app.state::<AppState>(), squad, enemy)?;
+
+    // On Android the player's say comes first: until then there's nothing
+    // to watch.
+    #[cfg(target_os = "android")]
+    let (session, screen) = {
+        let _ = id;
+        set_panel(app, panel, true)?;
+        crate::screen::open(app)?
+    };
 
     let stop = Arc::new(AtomicBool::new(false));
     let (ask, controls) = mpsc::channel();
@@ -130,9 +173,13 @@ fn start(app: &AppHandle, id: u64, squad: Vec<Member>, enemy: Enemy, panel: Pane
     let thread = thread::Builder::new()
         .name("live watch".into())
         .spawn(move || {
+            #[cfg(target_os = "android")]
+            let opening = Ok::<_, dps_capture::CaptureError>(screen);
             // The window has to be opened on the thread that takes its
             // pictures.
-            let source = match window::open(id) {
+            #[cfg(not(target_os = "android"))]
+            let opening = window::open(id);
+            let source = match opening {
                 Ok(source) => source,
                 Err(e) => {
                     let _ = opened.send(Err(e.to_string()));
@@ -140,22 +187,32 @@ fn start(app: &AppHandle, id: u64, squad: Vec<Member>, enemy: Enemy, panel: Pane
                 }
             };
             let _ = opened.send(Ok(()));
-            let ended = watch::run(source, live, &flag, &controls, |report| {
+            let ended = watch::run(source, live, &flag.clone(), &controls, |report| {
                 if let Report::Update(update) = report {
                     #[cfg(windows)]
                     crate::overlay::follow(&emitter, update.window.as_ref());
+                    #[cfg(target_os = "android")]
+                    crate::screen::show(session, &update);
                     let _ = emitter.emit(UPDATE, update);
                 }
             });
+            #[cfg(target_os = "android")]
+            crate::screen::close(session);
             // Asked to stop, it goes quietly: whoever asked knows. Only an
             // end of its own is news (the window was closed).
             if let Err(why) = ended {
+                // Says the watch is over to whoever looks at it next.
+                flag.store(true, Ordering::Relaxed);
                 #[cfg(windows)]
                 crate::overlay::close(&emitter);
                 let _ = emitter.emit(STOPPED, Stopped { reason: why.to_string() });
             }
         })
-        .map_err(|e| format!("the watch couldn't start: {e}"))?;
+        .map_err(|e| {
+            #[cfg(target_os = "android")]
+            crate::screen::close(session);
+            format!("the watch couldn't start: {e}")
+        })?;
     wait.recv().map_err(|_| "the watch ended before it began".to_string())??;
 
     let before = state.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).replace(Running { stop, ask, thread });
@@ -165,7 +222,17 @@ fn start(app: &AppHandle, id: u64, squad: Vec<Member>, enemy: Enemy, panel: Pane
         before.end();
     }
     // Without the panel the numbers still show in the app's own window.
-    let _ = set_panel(app, panel, true);
+    let _ = set_panel(app, panel, watching(app));
+    // A stop that came while this start was under way found nothing to
+    // stop (the page was reloaded): it's honoured now.
+    if state.stops.load(Ordering::SeqCst) != stops {
+        self::stop(app);
+        return Err("it was stopped while starting".into());
+    }
+    #[cfg(windows)]
+    if !watching(app) {
+        crate::overlay::close(app);
+    }
     Ok(Started { unseen })
 }
 
@@ -179,6 +246,7 @@ impl Running {
 
 /// Ends the running watch, if any, and waits for it to be gone.
 pub fn stop(app: &AppHandle) {
+    app.state::<LiveState>().stops.fetch_add(1, Ordering::SeqCst);
     let running = app.state::<LiveState>().watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
     if let Some(running) = running {
         running.end();
@@ -211,11 +279,12 @@ fn prepare(state: &AppState, squad: Vec<Member>, enemy: Enemy) -> Result<(Live, 
         setups.push(setup);
         // Both the base and the Elite 2 art: the card shows whichever the
         // player has set.
-        let mut pictures = pictures_of(&member.id);
-        if pictures.is_empty() && wiki_answers {
+        // Asking costs nothing once an operator was looked up in full, and
+        // completes one whose Elite 2 art failed to arrive the first time.
+        if wiki_answers {
             wiki_answers = avatars::look_up_once(&folder, &member.id, &name, has_e2).is_ok();
-            pictures = pictures_of(&member.id);
         }
+        let pictures = pictures_of(&member.id);
         if pictures.is_empty() {
             unseen.push(name);
         } else {

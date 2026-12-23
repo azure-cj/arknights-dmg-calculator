@@ -36,9 +36,9 @@ a fix there reaches both.
 | `crates/dps-core` | Damage formulas, stat math, and the live battle tracker |
 | `crates/dps-data` | Reads the game tables, converts them to a compact bundle, and turns an operator plus build into a tracker setup |
 | `crates/dps-vision` | The screen reader: turns captured frames into tracker events. It reads the game clock (speed, slow motion, pause) and sees operators placed, leaving the field and using their skills |
-| `crates/dps-capture` | Live on PC: takes pictures of the game's window, runs the screen reader on them and hands out the numbers a few times a second |
+| `crates/dps-capture` | Live mode: takes pictures of the game's window on PC, or is handed the phone's screen on Android, runs the screen reader on them and hands out the numbers a few times a second |
 | `crates/akdata` | Command-line tool: download tables and avatars, export the bundle, print an operator's DPS |
-| `apps/live-dps` | The Tauri 2 app for Android and PC: squad, operator builds and DPS. On PC it also has live mode, with a panel over the game |
+| `apps/live-dps` | The Tauri 2 app for Android and PC: squad, operator builds and DPS, and live mode with a panel over the game. The Kotlin part for Android is in `screen-plugin` |
 
 ## Status
 
@@ -55,7 +55,7 @@ a fix there reaches both.
 | Screen reader, operators: placed and leaving the field, from the deploy bar | ✅ checked on 3 recordings |
 | Screen reader, skills starting and ending, from the bars under each operator | ✅ checked on 2 recordings |
 | Live mode on PC: watches the game's window, with the numbers in the app and in a panel over the game | ✅ checked by playing a recording in a window |
-| Live overlay on Android (floating panel over the game) | ⏳ next: screen capture on the phone |
+| Live mode on Android: reads the phone's screen, with a panel floating over the game | 🧪 written, not tried on a phone yet |
 
 ## Phone app
 
@@ -101,7 +101,7 @@ damage as the battle goes.
 
 A new battle is noticed by itself. After ten seconds without a battle on
 screen, the next one counts as new, unless the operators that were on the
-field are still standing where they stood: looking at something else for a
+field are still out of the deploy bar: looking at something else for a
 while doesn't lose the battle. **New battle** starts the numbers over by
 hand; in a battle it keeps who is on the field. The numbers are counted
 against the enemy set on the home screen.
@@ -125,6 +125,20 @@ cargo run --release -p dps-capture --example watch -- 60 "<part of the title>" <
 It prints each change as it sees it for 60 seconds, then the totals. To try
 it without the game, play a recording in a window, for example
 `ffplay -an <video>`.
+
+## Live mode on Android
+
+1. Set up your squad in the app and press **Start live**.
+2. The first time, Android opens the "Display over other apps" setting: allow
+   it for Live DPS (it's for the panel). Then allow screen sharing. Android
+   asks that every time. The pictures are read on the phone and thrown away;
+   nothing is sent anywhere.
+3. Open the game and start a stage. The panel shows over the game only, and
+   touches go through it.
+
+To stop, go back to the app and press **Stop**, or end the screen sharing
+from the status bar. Locking the phone can end it too: newer Android versions
+turn screen sharing off then.
 
 ## Try it
 
@@ -384,10 +398,13 @@ cargo run --release -p dps-vision --example operators -- <video> <fps> <start> <
   `mediaProjection`. The user approves capture each session; recent Android
   versions require this.
 - The overlay is a `TYPE_APPLICATION_OVERLAY` view, which needs the "Display
-  over other apps" permission. It's click-through during battle and draggable
-  when unlocked.
-- Frames are scaled to 1280×720 before recognition, so templates work on any
-  phone resolution.
+  over other apps" permission. Touches go through it; from Android 12 on that
+  needs it to be at least 20% see-through. It sits at the left or right edge.
+- The system scales the pictures so their shorter side is 864 pixels, on any
+  phone. They go to Rust through JNI, 30 a second at most.
+- The capture sees the panel too. It keeps clear of the places the reader
+  looks at and uses none of the colours it looks for. A recording with such a
+  panel drawn in reads the same as without.
 - Builds run on GitHub Actions (see [Phone app](#phone-app)). Building
   locally instead needs Java 17, the Android SDK command-line tools and the
   NDK, plus `rustup target add aarch64-linux-android`. Android Studio itself
@@ -415,9 +432,10 @@ in-game overlay isn't possible there.
 - When a talent counts is read from its English text, so an unusual wording
   can put a talent in the wrong group.
 - Team buffs from other operators aren't applied yet.
-- Live mode runs on Windows only so far. On Android the screen reader isn't
-  fed from the phone's screen yet, so the overlay can't run there yet.
-- Live mode reads the inside of one window. The game has to fill it (black
+- Live mode on Android hasn't been tried on a phone yet. If a health bar is
+  under the panel, that operator's skill can't be read: move the panel to the
+  other side.
+- On PC, live mode reads the inside of one window. The game has to fill it (black
   bars around the game are fine, an emulator's own toolbars are not), all
   of it has to be on screen, and it can't be minimised. A game drawn less
   than about 650 pixels tall loses skill reading.

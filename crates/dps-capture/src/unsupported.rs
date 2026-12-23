@@ -1,5 +1,5 @@
-//! Systems where a window can't be watched yet. On Android the screen will
-//! come from the system's screen capture instead of from a window.
+//! Systems where a window can't be watched. On Android the whole screen is
+//! captured instead: see [`crate::fed`].
 
 use dps_vision::Frame;
 

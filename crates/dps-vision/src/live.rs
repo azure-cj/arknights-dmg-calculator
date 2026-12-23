@@ -29,11 +29,17 @@ pub const LONGEST_STEP: f64 = 2.0;
 /// belong to the battle around them.
 pub const NEW_BATTLE_AFTER: f64 = 10.0;
 
-/// After such a break with operators on the field, their bars say whether
-/// it's still the same battle: if none of them shows on this many readings
-/// of the field, it's a new one. The player may only have looked at
-/// something else for a while.
+/// After such a break with operators on the field, the deploy bar says
+/// whether it's still the same battle: in a new one their cards are all
+/// back in it. If some are still out after this many readings of the bar,
+/// it's the same battle, and the player only looked at something else for
+/// a while.
 pub const SAME_BATTLE_READINGS: u32 = 10;
+
+/// A battle that has been off the screen this long, in seconds, is over as
+/// far as starting the numbers by hand goes. Shorter gaps happen inside a
+/// battle.
+pub const OVER_AFTER: f64 = 3.0;
 
 pub struct Live {
     squad: Squad,
@@ -50,9 +56,9 @@ pub struct Live {
     /// This battle has shown on screen.
     begun: bool,
     /// A battle is back after a long break and it isn't known yet whether
-    /// it's the same one: the readings of the field since, none of which
-    /// showed the bars followed before.
-    returning: Option<u32>,
+    /// it's the same one: the readings of the deploy bar since, and who
+    /// was on the field before the break.
+    returning: Option<(u32, Vec<usize>)>,
     battles: u32,
     refused: u32,
 }
@@ -84,6 +90,11 @@ impl Live {
     /// returns what it shows changing.
     pub fn frame(&mut self, frame: &Frame, seconds: f64) -> Vec<BattleEvent> {
         let mut step = self.last_frame.map_or(0.0, |t| (seconds - t).clamp(0.0, LONGEST_STEP));
+        // No frames at all for a long time (the window was hidden) is a
+        // long time away as well: the battle may have changed meanwhile.
+        if let Some(last) = self.last_frame.filter(|&t| self.begun && seconds - t >= NEW_BATTLE_AFTER) {
+            self.away_since.get_or_insert(last);
+        }
         self.last_frame = Some(seconds);
         let operators = self.last_operators.is_none_or(|t| !(0.0..OPERATOR_STEP).contains(&(seconds - t)));
         if operators {
@@ -97,31 +108,29 @@ impl Live {
             if self.away_since.take().is_some_and(|t| seconds - t >= NEW_BATTLE_AFTER) {
                 // A battle again after a long time without one. With
                 // operators on the field it may be the one from before:
-                // their bars will tell. With nobody on it there's nothing
-                // to tell by, and little to lose.
-                if self.reader.deployed().next().is_some() {
-                    self.returning = Some(0);
-                } else {
+                // the deploy bar will tell. With nobody on it there's
+                // nothing to tell by, and little to lose.
+                let on_field: Vec<usize> = self.reader.deployed().collect();
+                if on_field.is_empty() {
                     new_battle = true;
+                } else {
+                    self.returning = Some((0, on_field));
                 }
             }
         } else if self.begun && self.away_since.is_none() {
             self.away_since = Some(seconds);
         }
-        // The field was read on this frame if the deploy bar was.
-        if let (Some(readings), true) = (self.returning, self.reader.bar().is_some()) {
-            let followed = self.reader.followed().next().is_some();
-            if followed && self.reader.in_sight() > 0 {
-                // Bars where the same operators' bars were: the same battle.
-                self.returning = None;
-            } else if readings + 1 >= SAME_BATTLE_READINGS {
-                self.returning = None;
-                // None of the bars followed before has shown: another
-                // battle. Where none were followed, the deploy bar tells:
-                // in a new battle every card is back in it.
-                new_battle = followed || self.reader.deployed().next().is_none();
-            } else {
-                self.returning = Some(readings + 1);
+        if self.reader.bar().is_some() {
+            if let Some((readings, on_field)) = self.returning.take() {
+                let still_out = self.reader.deployed().any(|member| on_field.contains(&member));
+                if !still_out {
+                    // Everyone who was on the field is back in the bar: a
+                    // new battle, whoever has been placed in it since.
+                    new_battle = true;
+                } else if readings + 1 < SAME_BATTLE_READINGS {
+                    self.returning = Some((readings + 1, on_field));
+                }
+                // Otherwise some are still out: the same battle.
             }
         }
         if new_battle {
@@ -159,10 +168,16 @@ impl Live {
 
     /// Starts the numbers over by hand. With a battle on screen only the
     /// numbers go back to zero: who is on the field and whose skill is on
-    /// stays known, and goes on counting. Between battles everything
-    /// starts afresh.
+    /// stays known, and goes on counting. Between battles (none on screen
+    /// for [`OVER_AFTER`] seconds) everything starts afresh.
     pub fn count_afresh(&mut self) {
-        if matches!(self.reader.state(), None | Some(HudState::Absent)) {
+        // The buttons also go for a moment inside a battle (a boss's
+        // entrance, a card being placed): only a longer gap is "between".
+        let over = match (self.away_since, self.last_frame) {
+            (Some(since), Some(now)) => now - since >= OVER_AFTER,
+            _ => !self.begun,
+        };
+        if over {
             self.start_over();
         } else {
             self.battle.clear_numbers();
@@ -383,15 +398,13 @@ mod tests {
         let all = [Spec::Card(&s, 3), Spec::Card(&b, 2), Spec::Card(&a, 1)];
         // The stage ends with "a" still on the field; the next one starts.
         player.show(Hud::Away, &[], &[], NEW_BATTLE_AFTER + 5.0);
-        player.show(Hud::Running, &all, &[], 0.5);
-        assert_eq!(player.live.battles(), 1, "not decided before the field was read a few times");
-        player.show(Hud::Running, &all, &[], 2.0);
+        player.show(Hud::Running, &all, &[], 2.5);
         assert_eq!(player.live.battles(), 2);
         let snapshot = player.live.snapshot();
         let a = &snapshot.operators[0];
         assert!(!a.deployed && a.total_damage == 0.0 && a.time_deployed == 0.0, "{a:?}");
         // The new battle's clock started when it was known to be new.
-        assert!(snapshot.game_time < 2.0, "{snapshot:?}");
+        assert!(snapshot.game_time < 2.5, "{snapshot:?}");
     }
 
     #[test]
@@ -443,8 +456,51 @@ mod tests {
     fn counting_afresh_between_battles_forgets_the_last_one() {
         let mut player = Player::new(10);
         with_a_on_the_field(&mut player);
-        player.show(Hud::Away, &[], &[], 2.0);
+        player.show(Hud::Away, &[], &[], OVER_AFTER + 1.0);
         player.live.count_afresh();
+        let a = &player.live.snapshot().operators[0];
+        assert!(!a.deployed && a.total_damage == 0.0, "{a:?}");
+    }
+
+    #[test]
+    fn counting_afresh_in_a_short_gap_keeps_who_is_on_the_field() {
+        let mut player = Player::new(10);
+        with_a_on_the_field(&mut player);
+        // A boss's entrance: the buttons are gone for a second.
+        player.show(Hud::Away, &[], &[], 1.0);
+        player.live.count_afresh();
+        let a = &player.live.snapshot().operators[0];
+        assert!(a.deployed && a.total_damage == 0.0, "{a:?}");
+    }
+
+    #[test]
+    fn a_new_battle_is_known_even_if_someone_is_placed_right_away() {
+        let mut player = Player::new(10);
+        with_a_on_the_field(&mut player);
+        let [a, b, s] = player.avatars.clone();
+        let all = [Spec::Card(&s, 3), Spec::Card(&b, 2), Spec::Card(&a, 1)];
+        let b_placed = [Spec::Card(&s, 3), Spec::Card(&a, 1)];
+        player.show(Hud::Away, &[], &[], NEW_BATTLE_AFTER + 5.0);
+        // The next stage: "a" is back in the bar, and "b" goes out at once,
+        // onto the tile where "a" stood.
+        player.show(Hud::Running, &all, &[], 0.25);
+        player.show(Hud::Selecting, &all, &[], 0.3);
+        player.show(Hud::Running, &b_placed, &[OWN], 3.0);
+        assert_eq!(player.live.battles(), 2);
+        let snapshot = player.live.snapshot();
+        assert_eq!(snapshot.operators[0].total_damage, 0.0, "{snapshot:?}");
+    }
+
+    #[test]
+    fn a_long_time_without_any_frames_is_a_long_break_too() {
+        let mut player = Player::new(10);
+        with_a_on_the_field(&mut player);
+        let [a, b, s] = player.avatars.clone();
+        let all = [Spec::Card(&s, 3), Spec::Card(&b, 2), Spec::Card(&a, 1)];
+        // The window is hidden for minutes; a new stage is on when it's back.
+        player.clock += 300.0;
+        player.show(Hud::Running, &all, &[], 3.0);
+        assert_eq!(player.live.battles(), 2);
         let a = &player.live.snapshot().operators[0];
         assert!(!a.deployed && a.total_damage == 0.0, "{a:?}");
     }
