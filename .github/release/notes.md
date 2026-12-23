@@ -7,7 +7,7 @@
   <sub>Android 7 or newer, 64-bit · @SIZE@ · stay signed in to GitHub to download</sub>
 </p>
 
-Live DPS reads your screen while you play Arknights, sees who is on the field and whose skill is on, and shows their estimated damage in a small panel over the game. Your taps go through the panel. The pictures are read on your phone and never sent anywhere.
+Live DPS reads your screen while you play Arknights, sees who is on the field and whose skill is on, and shows their estimated skill damage in a small panel over the game. Your taps go through the panel. The pictures are read on your phone and never sent anywhere.
 
 <p align="center">
   <img src="https://github.com/@REPO@/blob/@SHA@/.github/release/screens.png?raw=true" alt="The app's two main screens: your squad, and the live numbers during a battle" width="520">
@@ -19,13 +19,14 @@ Live DPS reads your screen while you play Arknights, sees who is on the field an
 
 1. Tap **Download for Android** above, then open the file.
 2. If Android asks, allow installs from your browser and tap **Install**. Updates install over the old version.
-3. Open the app and download the game data. It's about 2.5 MB, and only needed the first time.
+3. Open the app and download the game data. It's about 4 MB, and only needed the first time.
 
 ## Use it in a stage
 
 1. Add the operators you're bringing, and set their builds.
-2. Tap **Start live**. The first time, allow "Display over other apps" and notifications. Android asks about screen sharing every time.
-3. Open Arknights and start the stage. The panel appears at the left edge.
+2. Pick the stage, then its boss or the enemy you want damage worked out against. If the boss changes form, tap the new form in the app.
+3. Tap **Start live**. The first time, allow "Display over other apps" and notifications. Android asks about screen sharing every time.
+4. Open Arknights and start the stage. The panel appears at the left edge.
 
 <details>
 <summary><b>Something not working?</b></summary>
@@ -33,6 +34,8 @@ Live DPS reads your screen while you play Arknights, sees who is on the field an
 
 - **"Display over other apps" is greyed out:** open Settings > Apps > Live DPS, tap the three dots and choose "Allow restricted settings".
 - **It stopped when the phone locked:** newer Android versions end screen sharing then. Tap **Start live** again.
+- **An operator shows "–":** only skills are counted, so the number appears when the skill turns on.
+- **It asks for the game data again after an update:** the new version needs newer data. Download it once more.
 - **A skill isn't counted:** the panel may be covering that operator's health bar. Move it to the other side in the app.
 
 </details>

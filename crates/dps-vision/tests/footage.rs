@@ -12,7 +12,7 @@
 //!
 //! cargo test -p dps-vision --release -- --ignored
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use dps_core::{AttackProfile, Battle, BattleEvent, Enemy, OperatorSetup};
 use dps_vision::hud::dp_bar_fill;
@@ -128,17 +128,28 @@ fn game_clock_matches_the_dp_bar() {
     }
 }
 
-/// The squad, with each operator's avatars: `<id>.png`, and `<id>_e2.png`
-/// when there is one.
+/// The operator's avatars: `<id>.png`, `<id>_e2.png` when there is one, and
+/// a `<id>_skin<name>.png` for each skin.
+fn avatars_of(images: &Path, id: &str) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(images).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap());
+    let mut mine: Vec<String> = files
+        .filter(|f| {
+            let rest = f.strip_prefix(id).and_then(|rest| rest.strip_suffix(".png"));
+            rest.is_some_and(|rest| rest.is_empty() || rest == "_e2" || rest.starts_with("_skin"))
+        })
+        .collect();
+    mine.sort_unstable();
+    mine.iter().map(|f| images.join(f)).collect()
+}
+
+/// The squad, with each operator's avatars, skins included.
 fn squad(ids: &[&str]) -> Squad {
     let images = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/images");
     let mut squad = Squad::new();
     for id in ids {
-        let mut pictures: Vec<Video> = [format!("{id}.png"), format!("{id}_e2.png")]
+        let mut pictures: Vec<Video> = avatars_of(&images, id)
             .iter()
-            .map(|f| images.join(f))
-            .filter(|p| p.exists())
-            .map(|p| Video::open(&p, Span::default()).unwrap())
+            .map(|p| Video::open(p, Span::default()).unwrap())
             .collect();
         assert!(!pictures.is_empty(), "no avatar for {id} in {}", images.display());
         let avatars: Vec<Frame> = pictures.iter_mut().map(|v| v.next_frame().unwrap().expect("an image").1).collect();
@@ -173,6 +184,36 @@ fn operator_events(id: &str, start: f64, length: f64, squad: Squad) -> Vec<(f64,
     events
 }
 
+/// The same, the way live mode reads: 30 frames a second, with the operators
+/// read about ten times a second, and sooner while a skill seems to change.
+fn live_events(id: &str, start: f64, length: f64, squad: Squad) -> Vec<(f64, String)> {
+    let mut video = Video::open(&clip(id), Span { start, length: Some(length), fps: Some(30.0) }).unwrap();
+    let setups = (0..squad.len()).map(|m| OperatorSetup { id: squad.id(m).to_string(), ..OperatorSetup::default() });
+    let mut live = Live::new(squad.clone(), setups.collect(), Enemy { def: 0.0, res: 0.0 });
+    let mut events = Vec::new();
+    while let Some((t, frame)) = video.next_frame().unwrap() {
+        for e in live.frame(&frame, t) {
+            match e {
+                BattleEvent::Deployed { op } => events.push((t, format!("deployed {op}"))),
+                BattleEvent::Retreated { op } => events.push((t, format!("retreated {op}"))),
+                BattleEvent::SkillStarted { op } => events.push((t, format!("skill on {op}"))),
+                BattleEvent::SkillEnded { op } => events.push((t, format!("skill off {op}"))),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(live.refused(), 0);
+    events
+}
+
+/// The events read the plain way and the live way, at the same time.
+fn both_ways(id: &str, start: f64, length: f64, squad: Squad) -> [Vec<(f64, String)>; 2] {
+    std::thread::scope(|scope| {
+        let live = scope.spawn(|| live_events(id, start, length, squad.clone()));
+        [operator_events(id, start, length, squad.clone()), live.join().unwrap()]
+    })
+}
+
 /// The events must come in this order, each between its two times (seconds
 /// into the clip), with nothing else.
 fn check(got: &[(f64, String)], want: &[(f64, f64, &str)]) {
@@ -190,7 +231,7 @@ fn sees_an_operator_placed_and_using_its_skill() {
     // Ch'en the Dawnstreak is placed at about 23.5 s. Her skill bar turns
     // orange at 35.4, 58.1 and 84.9 s, and is back to empty green at 42.2
     // and 67.7 s.
-    let events = operator_events("iNjTIJvJI48", 10.0, 80.0, squad(&["char_1050_chen3"]));
+    for events in both_ways("iNjTIJvJI48", 10.0, 80.0, squad(&["char_1050_chen3"])) {
     check(
         &events,
         &[
@@ -202,6 +243,7 @@ fn sees_an_operator_placed_and_using_its_skill() {
             (84.8, 85.5, "skill on char_1050_chen3"),
         ],
     );
+    }
 }
 
 #[test]
@@ -217,7 +259,7 @@ fn sees_operators_placed_and_using_skills_on_a_phone_recording() {
     // 36.0 s (Haruka) and 49.3 s (Pramanix), and are back to green at
     // 48.0 s (SilverAsh) and 49.8 s (Haruka).
     let ids = ["char_1045_svash2", "char_1046_sbell2", "char_4202_haruka", "char_376_therex"];
-    let events = operator_events("BE6z7FnSxko", 8.0, 50.0, squad(&ids));
+    for events in both_ways("BE6z7FnSxko", 8.0, 50.0, squad(&ids)) {
     check(
         &events,
         &[
@@ -231,6 +273,7 @@ fn sees_operators_placed_and_using_skills_on_a_phone_recording() {
             (49.7, 50.4, "skill off char_4202_haruka"),
         ],
     );
+    }
 }
 
 #[test]
@@ -241,7 +284,7 @@ fn sees_operators_placed_and_leaving_through_subtitles() {
     // 52.2 s. Yato and Durin have no skills, so none may be reported, though
     // operators around them use theirs and the blue box around the tile to
     // defend lights up like a health bar each time one is placed.
-    let events = operator_events("0D5Pwp027j0", 30.0, 90.0, squad(&["char_502_nblade", "char_501_durin"]));
+    for events in both_ways("0D5Pwp027j0", 30.0, 90.0, squad(&["char_502_nblade", "char_501_durin"])) {
     check(
         &events,
         &[
@@ -252,6 +295,24 @@ fn sees_operators_placed_and_leaving_through_subtitles() {
             (90.5, 92.0, "deployed char_501_durin"),
             (107.5, 108.5, "deployed char_502_nblade"),
             (108.5, 110.0, "retreated char_502_nblade"),
+        ],
+    );
+    }
+}
+
+#[test]
+#[ignore]
+fn sees_operators_wearing_skins() {
+    // Spot and Caper both wear a skin here, so neither their base nor their
+    // Elite 2 avatar is on the card. Spot is placed at 34.8 s and Caper at
+    // 41.6 s; the player starts Caper's skill at 53.3 s.
+    let events = operator_events("0D5Pwp027j0", 30.0, 30.0, squad(&["char_284_spot", "char_4100_caper"]));
+    check(
+        &events,
+        &[
+            (34.5, 36.0, "deployed char_284_spot"),
+            (41.4, 42.9, "deployed char_4100_caper"),
+            (53.2, 54.2, "skill on char_4100_caper"),
         ],
     );
 }
@@ -287,6 +348,6 @@ fn a_live_session_counts_skill_time_on_the_games_clock() {
     let chen = &snapshot.operators[0];
     // She's on the field with her third use running when the stretch ends.
     assert!(chen.deployed && chen.skill_active, "{chen:?}");
-    let expected = 100.0 * (chen.time_deployed - chen.time_skill) + 300.0 * chen.time_skill;
+    let expected = 300.0 * chen.time_skill;
     assert!((chen.total_damage - expected).abs() < 1e-6, "{chen:?}");
 }

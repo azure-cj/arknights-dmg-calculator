@@ -3,7 +3,8 @@
 //! [`crate::convert`] builds this from the raw game tables once; the Android
 //! and PC apps load the result (a few MB of JSON) instead of ~50 MB of tables.
 
-use dps_core::{AttackProfile, Attributes, DamageType, PhaseStats};
+use crate::stages::{EnemyData, Stage};
+use dps_core::{AttackProfile, Attributes, DamageType, ExtraHit, PhaseStats};
 use serde::{Deserialize, Serialize};
 
 /// Attack intervals never drop below this, however many interval reductions stack.
@@ -11,7 +12,7 @@ pub const MIN_INTERVAL: f64 = 0.05;
 
 /// The bundle format [`crate::convert()`] writes. Raised whenever a bundle's
 /// contents change, so apps know to convert the tables again.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GameData {
@@ -21,6 +22,11 @@ pub struct GameData {
     /// Which server the data came from: `en`, `cn`, `jp`, `kr` or `tw`.
     pub server: String,
     pub operators: Vec<OperatorData>,
+    /// Stages to pick an enemy from, in the game's order.
+    #[serde(default)]
+    pub stages: Vec<Stage>,
+    #[serde(default)]
+    pub enemies: Vec<EnemyData>,
 }
 
 impl GameData {
@@ -51,6 +57,10 @@ pub struct OperatorData {
     pub damage_type: DamageType,
     /// False for healers and operators that don't attack; their DPS is 0.
     pub deals_damage: bool,
+    /// ATK +% a skill starts with from the class trait: Liberators build it
+    /// up while no skill is on. Taken as fully built up.
+    #[serde(default)]
+    pub charged_atk_pct: f64,
     /// One entry per elite phase (E0, E1, E2).
     pub phases: Vec<PhaseStats>,
     /// Stat bonus gained at each potential from 2 to 6 (index 0 is potential 2).
@@ -137,15 +147,38 @@ pub struct SkillLevel {
     /// Set when the skill makes the operator deal a different damage type.
     pub damage_type: Option<DamageType>,
     pub effects: Effects,
+    /// Damage the skill deals besides the operator's attacks.
+    #[serde(default)]
+    pub extras: Vec<ExtraEffect>,
+    /// An instant skill that goes off by itself as the operator is placed.
+    #[serde(default)]
+    pub on_placing: bool,
+    /// The operator doesn't attack while the skill is on.
+    #[serde(default)]
+    pub no_attack: bool,
     /// Skill parameters that can change damage but aren't modeled. When this
     /// isn't empty, the skill's numbers are approximate.
     pub unhandled: Vec<String>,
 }
 
+/// Damage a skill deals besides the operator's attacks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExtraEffect {
+    /// Of one hit, as a part of the operator's ATK.
+    pub scale: f64,
+    /// The operator's own if not set.
+    pub damage_type: Option<DamageType>,
+    pub hits: f64,
+    pub max_targets: f64,
+    pub when: ExtraWhen,
+}
+
+pub use dps_core::HitWhen as ExtraWhen;
+
 impl SkillLevel {
     /// True when every damage-relevant parameter of this skill is modeled.
     pub fn is_exact(&self) -> bool {
-        self.unhandled.is_empty() && self.kind != SkillKind::Passive
+        self.unhandled.is_empty()
     }
 
     /// The attack profile while this skill applies. `targets` caps how many
@@ -155,6 +188,25 @@ impl SkillLevel {
             damage_type: self.damage_type.unwrap_or(base.damage_type),
             ..self.effects.apply(base, targets)
         }
+    }
+
+    /// The hits of [`SkillLevel::extras`], for an operator that attacks like
+    /// `skill` (what [`SkillLevel::apply`] gives) while the skill is on.
+    pub fn extra_hits(&self, skill: &AttackProfile, targets: f64) -> Vec<ExtraHit> {
+        self.extras
+            .iter()
+            .map(|extra| ExtraHit {
+                profile: AttackProfile {
+                    damage_type: extra.damage_type.unwrap_or(skill.damage_type),
+                    atk_scale: extra.scale,
+                    hits_per_attack: extra.hits,
+                    targets: extra.max_targets.min(targets.max(1.0)),
+                    crit_chance: 0.0,
+                    ..skill.clone()
+                },
+                when: extra.when,
+            })
+            .collect()
     }
 }
 

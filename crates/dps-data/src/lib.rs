@@ -17,24 +17,30 @@
 //! aren't applied yet.
 
 pub mod convert;
+mod fixes;
+mod forms;
 pub mod images;
 pub mod model;
 pub mod raw;
 mod setup;
+pub mod stages;
 mod text;
 
 pub use convert::{convert, load_bundle, LoadError, Tables, TABLES};
 pub use images::{ImageIndex, ImageKind, OperatorImages};
 pub use model::{
-    Effects, GameData, ModuleData, OperatorData, SkillData, SkillKind, SkillLevel, SpRecovery, TalentData,
+    Effects, ExtraEffect, ExtraWhen, GameData, ModuleData, OperatorData, SkillData, SkillKind, SkillLevel, SpRecovery, TalentData,
     TalentUpgrade, TalentWhen, FORMAT,
 };
 pub use setup::{BuildChoice, BuildError, ModuleChoice};
+pub use forms::EnemyForm;
+pub use stages::{level_url, EnemyData, EnemyRank, EnemyStats, Stage, StageEnemy};
 
 /// Servers with published game data, and where their tables live.
 pub const SERVERS: [&str; 5] = ["en", "cn", "jp", "kr", "tw"];
 
 /// Where the raw tables for `server` can be downloaded from.
 pub fn table_url(server: &str, table: &str) -> String {
-    format!("https://raw.githubusercontent.com/ArknightsAssets/ArknightsGamedata/master/{server}/gamedata/excel/{table}")
+    let folder = if table == convert::ENEMY_DATABASE { "levels/enemydata" } else { "excel" };
+    format!("https://raw.githubusercontent.com/ArknightsAssets/ArknightsGamedata/master/{server}/gamedata/{folder}/{table}")
 }

@@ -7,7 +7,11 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const STORE_KEY = 'livedps.v1';
-const DEFAULT_ENEMY = { def: 300, res: 20, targets: 1 };
+// `pick` is the enemy chosen from a stage or by name: { name, rank, stage,
+// forms, form }, where stage is { id, code, name, mode } or null, and form is
+// which of forms ({ name, def, res }) it is in now, if it has any. Typed
+// numbers have no pick.
+const DEFAULT_ENEMY = { def: 300, res: 20, targets: 1, pick: null };
 // The panel over the game in live mode: shown or not, and at which edge.
 const DEFAULT_PANEL = { show: true, side: 'left' };
 const RARITY_COLOR = { 6: '#F2A33A', 5: '#E8C547', 4: '#B79CFF', 3: '#4CC3FF', 2: '#9FD27A', 1: '#AEB6C2' };
@@ -81,6 +85,16 @@ function currentEnemy() {
     res: Math.min(100, Math.max(0, Number(saved.enemy.res) || 0)),
   };
 }
+
+// What the numbers are worked out against, in a few words. Safe as HTML.
+function versus() {
+  const { def, res } = currentEnemy();
+  const { pick } = saved.enemy;
+  const form = pick && formOf(pick);
+  return `vs ${pick ? `${esc(pick.name)} · ` : ''}${form ? `${esc(form.name)} · ` : ''}DEF ${num(def)} · RES ${num(res)}`;
+}
+
+const formOf = (pick) => pick.forms?.[pick.form];
 
 // A saved build with the number of targets from the enemy section, which is
 // where the player sets it.
@@ -175,8 +189,8 @@ window.addEventListener('popstate', () => {
 
 function showFirstRun(status = {}) {
   const intro = status.outdated
-    ? "This version of the app reads more from the game data, like talents, so it needs a fresh copy. It's about 2.5 MB. Your squad stays as it is."
-    : "First, the app downloads the game data: every operator, skill and module from the English server. It's about 2.5 MB and stays on this device.";
+    ? "This version of the app reads more from the game data, like stages and enemies, so it needs a fresh copy. It's about 4 MB. Your squad stays as it is."
+    : "First, the app downloads the game data: every operator, skill, stage and enemy from the English server. It's about 4 MB and stays on this device.";
   $('#app').innerHTML = `
     <section class="onboard">
       <div class="logo" aria-hidden="true"><i></i><i></i><i></i></div>
@@ -237,7 +251,8 @@ function showHome() {
       <button class="btn dashed" id="add" type="button">+ Add operator</button>
     </section>
     <section class="section" aria-labelledby="enemy-title">
-      <h2 class="label" id="enemy-title">Enemy to compare against</h2>
+      <h2 class="label" id="enemy-title">Enemy</h2>
+      <div id="picked"></div>
       <div class="grid3">
         <label class="lbl">DEF<input class="field num" id="def" type="number" inputmode="numeric" min="0" value="${esc(e.def)}"></label>
         <label class="lbl">RES<input class="field num" id="res" type="number" inputmode="numeric" min="0" max="100" value="${esc(e.res)}"></label>
@@ -248,14 +263,54 @@ function showHome() {
   for (const key of ['def', 'res', 'targets']) {
     $(`#${key}`).addEventListener('change', (event) => {
       saved.enemy[key] = Number(event.target.value) || 0;
+      // Other numbers than the picked enemy's: it's no longer that one.
+      if (key !== 'targets') saved.enemy.pick = null;
       persist();
+      renderPicked();
       renderSquad();
     });
   }
+  renderPicked();
   $('#add').addEventListener('click', openSearch);
   $('#live')?.addEventListener('click', wholeScreen ? () => startLive(0) : openWindows);
   renderSquad();
 }
+
+// The enemy picked, or the button to pick one. The same in live mode.
+function renderPicked() {
+  const box = $('#picked');
+  if (!box) return;
+  const { pick } = saved.enemy;
+  box.innerHTML = pick
+    ? `<button class="card picked" id="pick-enemy" type="button">
+        <span class="grow"><span class="name">${esc(pick.name)}</span><span class="sub">${esc(pick.stage ? stageLine(pick.stage) : 'Usual stats, no stage picked')}</span></span>
+        ${rankTag(pick.rank)}${ICON_CHEVRON}
+      </button>
+      ${formSwitch(pick)}
+      <p class="faint small">Skill damage is worked out as if this enemy is the one being hit.${pick.forms?.length ? " When it changes form, tap the new one: the app can't see that by itself." : ''}</p>`
+    : '<button class="btn dashed" id="pick-enemy" type="button">Pick a stage and its boss or enemy</button>';
+  $('#pick-enemy').addEventListener('click', openEnemies);
+  for (const node of $$('[data-form]', box)) {
+    node.addEventListener('click', () => {
+      const form = Number(node.dataset.form);
+      const { def, res } = pick.forms[form];
+      setEnemy({ ...saved.enemy, def, res, pick: { ...pick, form } });
+      $(`[data-form="${form}"]`)?.focus();
+    });
+  }
+}
+
+// The boss's forms, to switch between while it's being fought.
+function formSwitch(pick) {
+  if (!pick.forms?.length) return '';
+  const buttons = pick.forms.map(
+    (form, i) => `<button type="button" data-form="${i}" aria-pressed="${i === pick.form}">${esc(form.name)}<span>DEF ${num(form.def)} · RES ${num(form.res)}</span></button>`,
+  );
+  return `<div class="seg forms" role="group" aria-label="Form of ${esc(pick.name)}">${buttons.join('')}</div>`;
+}
+
+const stageLine = (stage) => [stage.code, stage.name, stage.mode].filter(Boolean).join(' · ');
+const rankTag = (rank) => (rank === 'normal' ? '' : `<span class="rank ${rank === 'boss' ? 'boss' : ''}">${rank === 'boss' ? 'Boss' : 'Elite'}</span>`);
 
 // The card at the top of the home screen: live mode where the device has
 // it, and what's still to come where it doesn't.
@@ -287,9 +342,8 @@ async function renderSquad() {
   const list = $('#squad');
   if (!list) return;
   const mine = ++squadRenders;
-  const enemy = currentEnemy();
   $('#squad-count').textContent = saved.squad.length;
-  $('#versus').textContent = `vs DEF ${num(enemy.def)} · RES ${num(enemy.res)}`;
+  $('#versus').innerHTML = versus();
   const start = $('#live');
   if (start) start.disabled = !saved.squad.length;
   if (!saved.squad.length) {
@@ -393,6 +447,165 @@ async function addOperator(id) {
   }
 }
 
+// ---------------------------------------------------------------- enemy sheet
+
+let enemyLoads = 0; // counts searches and stages opened, so a late answer is dropped
+
+// Straight to the enemies of the stage picked before, if there is one:
+// changing from one of them to the boss is the usual reason to come back.
+function openEnemies() {
+  openSheet('');
+  const { pick } = saved.enemy;
+  if (pick?.stage) showStage(pick.stage);
+  else showEnemySearch();
+}
+
+function showEnemySearch(query = '') {
+  enemyLoads += 1;
+  const sheet = swapSheet(`
+    <div class="sheet-head">
+      <h2 class="grow">Pick a stage or enemy</h2>
+      <button class="icon-btn" type="button" data-close aria-label="Close">${ICON_CLOSE}</button>
+    </div>
+    <input class="field" id="enemy-query" type="search" placeholder="Stage or enemy, for example 7-18" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Stage or enemy">
+    <div class="stack" id="enemy-results"></div>`);
+  const input = $('#enemy-query', sheet);
+  input.value = query;
+  const search = async () => {
+    const mine = ++enemyLoads;
+    let found = { stages: [], enemies: [] };
+    let problem = '';
+    try {
+      found = await invoke('find_enemy', { query: input.value });
+    } catch (err) {
+      problem = String(err);
+    }
+    if (mine === enemyLoads) showFound(found, input.value, problem);
+  };
+  input.addEventListener('input', search);
+  search();
+  setTimeout(() => input.focus(), 60);
+}
+
+function showFound({ stages, enemies }, query, problem) {
+  const box = $('#enemy-results');
+  if (!box) return;
+  if (problem || (!stages.length && !enemies.length)) {
+    const hint = query.trim() ? 'No stage or enemy matches that.' : "Type a stage's code or name, or an enemy's name.";
+    box.innerHTML = problem ? `<p class="error">${esc(problem)}</p>` : `<p class="faint small">${hint}</p>`;
+    return;
+  }
+  const stageRows = stages
+    .map(
+      (s, i) => `<li><button class="row" type="button" data-stage="${i}">
+        <span class="grow"><span class="name">${esc(s.code)} · ${esc(s.name)}</span><span class="sub">${esc([s.area, s.mode].filter(Boolean).join(' · '))}</span></span>
+        ${ICON_CHEVRON}
+      </button></li>`,
+    )
+    .join('');
+  box.innerHTML =
+    (stages.length ? `<div><h3 class="label">Stages</h3><ul class="rows">${stageRows}</ul></div>` : '') +
+    (enemies.length ? `<div><h3 class="label">Enemies, with their usual stats</h3><ul class="rows">${enemyRows(enemies)}</ul></div>` : '');
+  for (const node of $$('[data-stage]', box)) {
+    node.addEventListener('click', () => {
+      const { id, code, name, mode } = stages[Number(node.dataset.stage)];
+      showStage({ id, code, name, mode }, query);
+    });
+  }
+  wireEnemies(box, enemies, null);
+}
+
+// One row for each form of a boss, so picking takes a single tap.
+const withForms = (enemies) =>
+  enemies.flatMap((e) => (e.forms.length ? e.forms.map(({ def, res }, form) => ({ ...e, def, res, form })) : [{ ...e, form: null }]));
+
+function enemyRows(enemies) {
+  const { pick } = saved.enemy;
+  const { def, res } = currentEnemy();
+  return withForms(enemies)
+    .map((e, i) => {
+      const form = formOf(e);
+      const chosen = pick?.name === e.name && formOf(pick)?.name === form?.name && def === e.def && res === e.res;
+      return `<li><button class="row" type="button" data-enemy="${i}" aria-pressed="${chosen}">
+        <span class="grow"><span class="name">${esc(e.name)}</span><span class="sub">${form ? `${esc(form.name)} · ` : ''}DEF ${num(e.def)} · RES ${num(e.res)}${form ? '' : ` · ${num(e.hp)} HP`}</span></span>
+        ${rankTag(e.rank)}
+      </button></li>`;
+    })
+    .join('');
+}
+
+function wireEnemies(box, enemies, stage) {
+  const rows = withForms(enemies);
+  for (const node of $$('[data-enemy]', box)) {
+    node.addEventListener('click', () => pickEnemy(rows[Number(node.dataset.enemy)], stage));
+  }
+}
+
+// The enemies of one stage, the boss first.
+async function showStage(stage, query = '') {
+  const mine = ++enemyLoads;
+  const sheet = swapSheet(`
+    <div class="sheet-head">
+      <div class="grow"><h2>${esc(stage.code)} · ${esc(stage.name)}</h2>${stage.mode ? `<span class="faint small">${esc(stage.mode)}</span>` : ''}</div>
+      <button class="icon-btn" type="button" data-close aria-label="Close">${ICON_CLOSE}</button>
+    </div>
+    <div id="stage-enemies"><p class="faint small">Getting the stage's enemies…</p></div>
+    <button class="btn" type="button" id="other-stage">Pick another stage</button>`);
+  $('#other-stage', sheet).addEventListener('click', () => showEnemySearch(query));
+  const box = $('#stage-enemies', sheet);
+  let enemies;
+  try {
+    enemies = await invoke('stage_enemies', { id: stage.id });
+  } catch (err) {
+    if (mine !== enemyLoads || !box.isConnected) return;
+    box.innerHTML = `<div class="stack"><p class="error">Couldn't get this stage's enemies: ${esc(err)}.</p><button class="btn" type="button" id="stage-again">Try again</button></div>`;
+    $('#stage-again', box).addEventListener('click', () => showStage(stage, query));
+    return;
+  }
+  if (mine !== enemyLoads || !box.isConnected) return;
+  if (!enemies?.length) {
+    box.innerHTML = '<p class="muted small">There\'s no enemy list for this stage: it\'s from an old event. Search for the enemy by its name instead.</p>';
+    return;
+  }
+  box.innerHTML = `<ul class="rows">${enemyRows(enemies)}</ul>`;
+  wireEnemies(box, enemies, stage);
+}
+
+function pickEnemy({ name, rank, def, res, forms, form }, stage) {
+  history.back();
+  // Damage to this one alone: an attack that hits five enemies still hits
+  // it once.
+  setEnemy({ def, res, targets: 1, pick: { name, rank, stage, forms, form } });
+}
+
+// Counts against another enemy from here on, live or not.
+async function setEnemy(enemy) {
+  saved.enemy = enemy;
+  persist();
+  renderPicked();
+  if (live?.shown) {
+    $('#live-versus').innerHTML = versus();
+    await tellEnemy();
+    return;
+  }
+  for (const key of ['def', 'res', 'targets']) $(`#${key}`).value = saved.enemy[key];
+  renderSquad();
+}
+
+// Tells the running watch whom to count against from here on.
+async function tellEnemy() {
+  let problem = '';
+  try {
+    await invoke('live_enemy', { squad: squadFor(), enemy: currentEnemy() });
+  } catch (err) {
+    problem = `Still counting against the enemy before: ${err}`;
+  }
+  const error = $('#live-enemy-error');
+  if (!error) return;
+  error.hidden = !problem;
+  error.textContent = problem;
+}
+
 // ---------------------------------------------------------------- build sheet
 
 async function openBuild(index, replace = false) {
@@ -472,18 +685,15 @@ function buildSheet(op, b, report, error) {
 
   let preview = '';
   if (report) {
-    const enemy = currentEnemy();
     const chosen = b.skill != null ? report.skills[b.skill] : null;
     const skillPart =
       chosen && chosen.value != null
-        ? ` · S${b.skill + 1} <span class="num accent">${chosen.approx ? '~' : ''}${num(chosen.value)}</span> <span class="faint small">${esc(chosen.unit)}</span>`
+        ? `S${b.skill + 1} <span class="num accent">${chosen.approx ? '~' : ''}${num(chosen.value)}</span> <span class="faint small">${esc(chosen.unit)}</span>`
         : '';
-    const normal = op.deals_damage
-      ? `Normal <span class="num">${report.normal_approx ? '~' : ''}${num(report.normal_dps)}</span> DPS`
-      : 'Heals or supports: not counted in damage';
+    const none = op.deals_damage ? 'Pick a skill: only skills are counted' : 'Heals or supports: not counted in damage';
     preview = `<div class="preview">
-        <span class="faint small">vs DEF ${num(enemy.def)} · RES ${num(enemy.res)} · ATK ${num(report.stats.atk)} · attacks every ${report.stats.interval.toFixed(2)} s</span>
-        <span>${normal}${op.deals_damage ? skillPart : ''}</span>
+        <span class="faint small">${versus()} · ATK ${num(report.stats.atk)} · attacks every ${report.stats.interval.toFixed(2)} s</span>
+        <span>${skillPart || none}</span>
       </div>`;
   }
 
@@ -751,10 +961,10 @@ async function startLive(windowId) {
         if (live === mine) leaveLive(event.payload.reason);
       }),
     ]);
+    const asked = { squad: squadFor(), enemy: currentEnemy() };
     const started = await invoke('live_start', {
       window: windowId,
-      squad: saved.squad.map((member) => ({ id: member.id, build: withTargets(member.build) })),
-      enemy: currentEnemy(),
+      ...asked,
       panel: saved.panel,
     });
     if (live !== mine) return; // it ended while starting
@@ -762,6 +972,8 @@ async function startLive(windowId) {
     // Only the window list is closed: another sheet opened meanwhile stays.
     if ($('#windows')) history.back();
     showLive();
+    // Another enemy was picked while it was starting.
+    if (JSON.stringify(asked) !== JSON.stringify({ squad: squadFor(), enemy: currentEnemy() })) await tellEnemy();
   } catch (err) {
     for (const stop of mine.stops) stop();
     if (live === mine) live = null;
@@ -773,15 +985,19 @@ async function startLive(windowId) {
   }
 }
 
+// The squad with its builds, as live mode takes it.
+function squadFor() {
+  return saved.squad.map((member) => ({ id: member.id, build: withTargets(member.build) }));
+}
+
 function showLive() {
-  const enemy = currentEnemy();
   const unseen = live.unseen.length
     ? `<p class="error">Not followed, because their picture couldn't be loaded: ${esc(live.unseen.join(', '))}. Check the connection and start again.</p>`
     : '';
   $('#app').innerHTML = `
     <header class="top">
       <h1>Live</h1>
-      <span class="tag" id="live-state">Looking</span>
+      <span class="tag" id="live-state">Waiting</span>
     </header>
     <section class="card totals" aria-label="The whole squad">
       <div><span class="label">Squad DPS</span><span class="num" id="team-dps">0</span></div>
@@ -792,10 +1008,16 @@ function showLive() {
     <section class="section" aria-labelledby="live-squad-title">
       <div class="section-head">
         <h2 class="label" id="live-squad-title">Operators</h2>
-        <span class="faint small">vs DEF ${num(enemy.def)} · RES ${num(enemy.res)}</span>
+        <span class="faint small" id="live-versus">${versus()}</span>
       </div>
       <ul class="rows live" id="live-rows" aria-live="off"><li class="empty faint small">Waiting for the first picture…</li></ul>
       ${unseen}
+    </section>
+    <section class="section" aria-labelledby="enemy-title">
+      <h2 class="label" id="enemy-title">Enemy</h2>
+      <div id="picked"></div>
+      <p class="faint small">Changing it counts from then on. Damage counted before stays.</p>
+      <p class="error" id="live-enemy-error" hidden></p>
     </section>
     <section class="section" aria-labelledby="panel-title">
       <h2 class="label" id="panel-title">Panel over the game</h2>
@@ -814,6 +1036,7 @@ function showLive() {
     <p class="small note" id="live-small" hidden>The game is drawn small here, so skills may be missed. Make its window bigger if you can.</p>`;
   for (const node of $$('[data-panel]')) node.addEventListener('click', () => choosePanel(node.dataset.panel));
   markPanel();
+  renderPicked();
   $('#new-battle').addEventListener('click', () => invoke('live_new_battle'));
   $('#stop-live').addEventListener('click', async () => {
     const mine = live;
@@ -851,7 +1074,7 @@ async function choosePanel(choice) {
 
 // What the tag in the corner says for each thing the screen can show.
 const LIVE_STATES = {
-  looking: { tag: 'Looking', hint: 'Looking for a battle in the window. Start a stage in the game.' },
+  looking: { tag: 'Waiting', hint: 'Waiting for the stage to start. Open one in the game.' },
   battle: { tag: '', hint: '' },
   paused: { tag: 'Paused', hint: '' },
   away: { tag: 'No battle', hint: 'No battle on screen now. These are the numbers of the last one.' },
@@ -860,7 +1083,7 @@ const LIVE_STATES = {
 
 // Where the screen itself is read, some hints are different.
 const PHONE_HINTS = {
-  looking: 'Reading the screen. Open the game and start a stage.',
+  looking: 'Waiting for the stage to start. Open the game and go into one.',
   hidden: 'No pictures are coming from the screen. Go back to the game to carry on.',
 };
 
@@ -893,10 +1116,10 @@ function renderLive(update) {
     if (!row) continue;
     row.node.classList.toggle('off', !o.deployed);
     row.node.classList.toggle('casting', o.skill_active);
-    row.dps.textContent = o.deployed ? num(o.live_dps) : '–';
+    row.dps.textContent = o.skill_active ? num(o.live_dps) : '–';
     let what = 'Not placed yet';
     if (o.skill_active) what = 'Skill on';
-    else if (o.deployed) what = 'On the field';
+    else if (o.deployed) what = 'Skill off';
     else if (o.time_deployed > 0) what = 'Off the field';
     if (o.bursts) what += ` · ${o.bursts} skill ${o.bursts === 1 ? 'use' : 'uses'}`;
     row.state.textContent = what;

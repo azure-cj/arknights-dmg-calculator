@@ -2,9 +2,9 @@
 //!
 //! The screen recognizer (on Android or PC) turns frames into [`BattleEvent`]s
 //! and calls [`Battle::tick`] with the real time since the last frame. The
-//! tracker keeps a game clock that respects 2x speed and pause, switches each
-//! operator between its normal and skill profile, and accumulates estimated
-//! damage. The overlay renders [`Battle::snapshot`].
+//! tracker keeps a game clock that respects 2x speed and pause, and adds up
+//! what each operator deals while its skill is on. Normal attacks aren't
+//! counted: nothing on screen says whether an operator has anyone to hit. The overlay renders [`Battle::snapshot`].
 
 use std::fmt;
 
@@ -20,14 +20,51 @@ pub struct OperatorSetup {
     pub normal: AttackProfile,
     /// Used while a timed or ammo skill is active.
     pub skill: AttackProfile,
-    /// An automatic "next attack" skill (Power Strike, Double Tap). It never
-    /// shows as active, so it is averaged into normal attacks instead.
+    /// Damage the skill deals besides the operator's attacks.
+    #[serde(default)]
+    pub extras: Vec<ExtraHit>,
+    /// A skill that turns itself on when the operator is placed: for how
+    /// many seconds.
+    #[serde(default)]
+    pub passive_for: Option<f64>,
+    /// The instant skill goes off by itself as the operator is placed.
+    #[serde(default)]
+    pub burst_on_placing: bool,
+    /// An automatic "next attack" skill (Power Strike, Double Tap). Each use
+    /// deals `profile` once; it goes off when there's someone to hit.
     #[serde(default)]
     pub proc_skill: Option<ProcSkill>,
     /// A manual instant skill. Activating it deals this attack once instead
     /// of switching to the skill profile.
     #[serde(default)]
     pub burst: Option<AttackProfile>,
+}
+
+/// Damage a skill deals besides the operator's attacks: a blast, damage over
+/// time, a second hit of another kind.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExtraHit {
+    /// `hits_per_attack` hits on `targets` enemies each time.
+    pub profile: AttackProfile,
+    pub when: HitWhen,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitWhen {
+    /// With each of the operator's attacks.
+    Attack,
+    /// Each time this many seconds pass.
+    Every(f64),
+    /// Once, as the skill starts.
+    Start,
+    /// Once, as the skill ends.
+    End,
+}
+
+/// One volley of a profile: all its hits on all its targets.
+fn volley(profile: &AttackProfile, enemy: &Enemy) -> f64 {
+    profile.hit_damage(enemy) * profile.hits_per_attack * profile.targets
 }
 
 /// One attack in every `every_attacks` uses `profile` instead of the normal attack.
@@ -52,12 +89,30 @@ impl OperatorSetup {
 
     /// DPS while a timed or ammo skill is active.
     pub fn skill_dps(&self, enemy: &Enemy) -> f64 {
-        self.skill.dps(enemy)
+        let extra = self.extras.iter().map(|extra| {
+            let every = match extra.when {
+                HitWhen::Attack => self.skill.attack_interval(),
+                HitWhen::Every(seconds) => seconds,
+                HitWhen::Start | HitWhen::End => return 0.0,
+            };
+            if every > 0.0 { volley(&extra.profile, enemy) / every } else { 0.0 }
+        });
+        self.skill.dps(enemy) + extra.sum::<f64>()
     }
 
-    /// Damage of one use of an instant skill, if this operator has one.
+    /// What the skill deals at once as it starts, or as it ends, besides
+    /// [`OperatorSetup::burst_damage`].
+    pub fn once_damage(&self, when: HitWhen, enemy: &Enemy) -> f64 {
+        self.extras.iter().filter(|extra| extra.when == when).map(|extra| volley(&extra.profile, enemy)).sum()
+    }
+
+    /// Damage of one use of an instant or next-attack skill, if this
+    /// operator has one.
     pub fn burst_damage(&self, enemy: &Enemy) -> Option<f64> {
-        self.burst.as_ref().map(|b| b.hit_damage(enemy) * b.hits_per_attack * b.targets)
+        let profile = self.burst.as_ref().or(self.proc_skill.as_ref().map(|p| &p.profile))?;
+        // It's one attack, so what comes with each attack comes once.
+        let extra = [HitWhen::Start, HitWhen::Attack, HitWhen::End].map(|when| self.once_damage(when, enemy));
+        Some(volley(profile, enemy) + extra.iter().sum::<f64>())
     }
 }
 
@@ -70,6 +125,9 @@ pub enum BattleEvent {
     Retreated { op: String },
     SkillStarted { op: String },
     SkillEnded { op: String },
+    /// The skill can't be watched any more; it may still be on. Counted as
+    /// off from here, without what it would deal at its end.
+    SkillLost { op: String },
     /// Game speed, normally 1.0 or 2.0.
     SpeedChanged { speed: f64 },
     Paused,
@@ -108,14 +166,24 @@ struct OperatorState {
     time_deployed: f64,
     time_skill: f64,
     bursts: u32,
+    /// On the field without a break, in the game's seconds.
+    since_placed: f64,
 }
 
 impl OperatorState {
     fn live_dps(&self, enemy: &Enemy) -> f64 {
-        match (self.deployed, self.skill_active) {
-            (false, _) => 0.0,
-            (true, true) => self.setup.skill_dps(enemy),
-            (true, false) => self.setup.normal_dps(enemy),
+        if self.skill_on() { self.setup.skill_dps(enemy) } else { 0.0 }
+    }
+
+    fn skill_on(&self) -> bool {
+        self.deployed && (self.skill_active || self.passive_left() > 0.0)
+    }
+
+    /// How much longer a passive skill is on, in the game's seconds.
+    fn passive_left(&self) -> f64 {
+        match self.setup.passive_for {
+            Some(seconds) => (seconds - self.since_placed).max(0.0),
+            None => 0.0,
         }
     }
 }
@@ -127,13 +195,14 @@ pub struct OperatorSnapshot {
     pub name: String,
     pub deployed: bool,
     pub skill_active: bool,
+    /// 0 while no skill is on.
     pub live_dps: f64,
     pub total_damage: f64,
-    /// Total damage divided by time on the field.
+    /// Damage per second of the time the skill was on.
     pub average_dps: f64,
     pub time_deployed: f64,
     pub time_skill: f64,
-    /// Times an instant (burst) skill was used.
+    /// Times an instant or next-attack skill was used.
     pub bursts: u32,
 }
 
@@ -169,6 +238,7 @@ impl Battle {
                 time_deployed: 0.0,
                 time_skill: 0.0,
                 bursts: 0,
+                since_placed: 0.0,
             })
             .collect();
         Self { enemy, game_time: 0.0, speed: 1.0, paused: false, ops }
@@ -187,11 +257,14 @@ impl Battle {
         self.game_time += dt;
         let enemy = self.enemy;
         for op in self.ops.iter_mut().filter(|op| op.deployed) {
-            op.total_damage += op.live_dps(&enemy) * dt;
-            op.time_deployed += dt;
-            if op.skill_active {
-                op.time_skill += dt;
+            // A passive skill can run out in the middle of the step.
+            let on = if op.skill_active { dt } else { dt.min(op.passive_left()) };
+            if on > 0.0 {
+                op.total_damage += op.live_dps(&enemy) * on;
+                op.time_skill += on;
             }
+            op.time_deployed += dt;
+            op.since_placed += dt;
         }
     }
 
@@ -202,7 +275,21 @@ impl Battle {
     /// ending a skill that isn't active does nothing.
     pub fn apply(&mut self, event: BattleEvent) -> Result<(), BattleError> {
         match event {
-            BattleEvent::Deployed { op } => self.op_mut(&op)?.deployed = true,
+            BattleEvent::Deployed { op } => {
+                let enemy = self.enemy;
+                let s = self.op_mut(&op)?;
+                if !s.deployed {
+                    s.since_placed = 0.0;
+                    if s.setup.passive_for.is_some() {
+                        s.total_damage += s.setup.once_damage(HitWhen::Start, &enemy);
+                    }
+                    if s.setup.burst_on_placing {
+                        s.total_damage += s.setup.burst_damage(&enemy).unwrap_or(0.0);
+                        s.bursts += 1;
+                    }
+                }
+                s.deployed = true;
+            }
             BattleEvent::Retreated { op } => {
                 let s = self.op_mut(&op)?;
                 s.deployed = false;
@@ -214,14 +301,28 @@ impl Battle {
                 if !s.deployed {
                     return Err(BattleError::NotDeployed(op));
                 }
-                if let Some(damage) = s.setup.burst_damage(&enemy) {
+                if s.setup.burst_on_placing {
+                    // It went off with the placing.
+                } else if let Some(damage) = s.setup.burst_damage(&enemy) {
                     s.total_damage += damage;
                     s.bursts += 1;
                 } else {
+                    // Seen starting twice, it still starts once.
+                    // One that starts with the placing has done so.
+                    if !s.skill_active && s.setup.passive_for.is_none() {
+                        s.total_damage += s.setup.once_damage(HitWhen::Start, &enemy);
+                    }
                     s.skill_active = true;
                 }
             }
-            BattleEvent::SkillEnded { op } => self.op_mut(&op)?.skill_active = false,
+            BattleEvent::SkillEnded { op } => {
+                let enemy = self.enemy;
+                let s = self.op_mut(&op)?;
+                if std::mem::take(&mut s.skill_active) {
+                    s.total_damage += s.setup.once_damage(HitWhen::End, &enemy);
+                }
+            }
+            BattleEvent::SkillLost { op } => self.op_mut(&op)?.skill_active = false,
             BattleEvent::SpeedChanged { speed } => {
                 if !(speed.is_finite() && speed > 0.0) {
                     return Err(BattleError::InvalidSpeed(speed));
@@ -233,6 +334,16 @@ impl Battle {
             BattleEvent::EnemyChanged { enemy } => self.enemy = enemy,
         }
         Ok(())
+    }
+
+    /// Works the numbers out from other profiles from here on, for the
+    /// operators named in `setups`. What was counted stays.
+    pub fn set_setups(&mut self, setups: &[OperatorSetup]) {
+        for op in &mut self.ops {
+            if let Some(setup) = setups.iter().find(|setup| setup.id == op.setup.id) {
+                op.setup = setup.clone();
+            }
+        }
     }
 
     /// Starts the numbers over without forgetting what's going on: the clock
@@ -256,10 +367,10 @@ impl Battle {
                 id: op.setup.id.clone(),
                 name: op.setup.name.clone(),
                 deployed: op.deployed,
-                skill_active: op.skill_active,
+                skill_active: op.skill_on(),
                 live_dps: op.live_dps(&self.enemy),
                 total_damage: op.total_damage,
-                average_dps: if op.time_deployed > 0.0 { op.total_damage / op.time_deployed } else { 0.0 },
+                average_dps: if op.time_skill > 0.0 { op.total_damage / op.time_skill } else { 0.0 },
                 time_deployed: op.time_deployed,
                 time_skill: op.time_skill,
                 bursts: op.bursts,
@@ -332,16 +443,101 @@ mod tests {
         s.operators.iter().find(|o| o.id == id).unwrap()
     }
 
+    fn skill_on(id: &str) -> BattleEvent {
+        BattleEvent::SkillStarted { op: id.into() }
+    }
+
+    /// The guard on the field with its skill on.
+    fn guard_fighting() -> Battle {
+        let mut b = battle();
+        b.apply(deployed("guard")).unwrap();
+        b.apply(skill_on("guard")).unwrap();
+        b
+    }
+
     #[test]
-    fn only_deployed_operators_deal_damage() {
+    fn only_a_skill_that_is_on_counts() {
         let mut b = battle();
         b.apply(deployed("guard")).unwrap();
         b.tick(10.0);
         let s = b.snapshot();
-        assert!(close(op(&s, "guard").total_damage, 5000.0));
-        assert!(close(op(&s, "guard").live_dps, 500.0));
-        assert!(close(op(&s, "caster").total_damage, 0.0));
-        assert!(close(op(&s, "caster").live_dps, 0.0));
+        assert_eq!((op(&s, "guard").total_damage, op(&s, "guard").live_dps), (0.0, 0.0));
+        assert!(close(op(&s, "guard").time_deployed, 10.0));
+        b.apply(skill_on("guard")).unwrap();
+        b.tick(10.0);
+        let s = b.snapshot();
+        assert!(close(op(&s, "guard").total_damage, 12000.0));
+        assert!(close(op(&s, "guard").live_dps, 1200.0));
+        assert_eq!((op(&s, "caster").total_damage, op(&s, "caster").live_dps), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_skill_that_starts_with_the_placing_counts_for_its_time() {
+        let mut g = guard();
+        g.passive_for = Some(3.0);
+        let blast = AttackProfile { base_atk: 300.0, ..Default::default() };
+        g.extras = vec![ExtraHit { profile: blast, when: HitWhen::Start }];
+        let mut b = Battle::new(ENEMY, vec![g]);
+        for placed in 1..=2 {
+            b.apply(deployed("guard")).unwrap();
+            assert!(op(&b.snapshot(), "guard").skill_active);
+            b.tick(2.0);
+            // Seen again, or its bar seen running: nothing starts over.
+            b.apply(deployed("guard")).unwrap();
+            b.apply(skill_on("guard")).unwrap();
+            b.apply(BattleEvent::SkillEnded { op: "guard".into() }).unwrap();
+            b.tick(2.0);
+            assert!(!op(&b.snapshot(), "guard").skill_active);
+            assert!(close(op(&b.snapshot(), "guard").total_damage, (3600.0 + 100.0) * placed as f64));
+            b.apply(BattleEvent::Retreated { op: "guard".into() }).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_blast_on_placing_counts_once_each_time() {
+        let mut g = guard();
+        g.burst = Some(g.skill.clone());
+        g.burst_on_placing = true;
+        let mut b = Battle::new(ENEMY, vec![g]);
+        for placed in 1..=2 {
+            b.apply(deployed("guard")).unwrap();
+            b.apply(deployed("guard")).unwrap();
+            b.apply(skill_on("guard")).unwrap();
+            b.tick(5.0);
+            assert!(close(op(&b.snapshot(), "guard").total_damage, 1200.0 * placed as f64));
+            assert!(!op(&b.snapshot(), "guard").skill_active);
+            b.apply(BattleEvent::Retreated { op: "guard".into() }).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_skill_out_of_sight_stops_without_its_end() {
+        let mut g = guard();
+        g.extras = vec![ExtraHit { profile: g.skill.clone(), when: HitWhen::End }];
+        let mut b = Battle::new(ENEMY, vec![g]);
+        b.apply(deployed("guard")).unwrap();
+        b.apply(skill_on("guard")).unwrap();
+        b.apply(BattleEvent::SkillLost { op: "guard".into() }).unwrap();
+        b.tick(5.0);
+        assert_eq!(op(&b.snapshot(), "guard").total_damage, 0.0);
+    }
+
+    #[test]
+    fn a_skills_extra_damage_comes_when_it_should() {
+        let hit = |atk: f64, when| ExtraHit { profile: AttackProfile { base_atk: atk + ENEMY.def, ..Default::default() }, when };
+        let mut g = guard();
+        // The guard attacks once a second for 1200.
+        g.extras = vec![hit(100.0, HitWhen::Attack), hit(90.0, HitWhen::Every(0.5)), hit(1000.0, HitWhen::Start), hit(5000.0, HitWhen::End)];
+        let mut b = Battle::new(ENEMY, vec![g]);
+        b.apply(deployed("guard")).unwrap();
+        b.apply(skill_on("guard")).unwrap();
+        b.apply(skill_on("guard")).unwrap();
+        assert!(close(op(&b.snapshot(), "guard").total_damage, 1000.0));
+        assert!(close(op(&b.snapshot(), "guard").live_dps, 1200.0 + 100.0 + 180.0));
+        b.tick(10.0);
+        b.apply(BattleEvent::SkillEnded { op: "guard".into() }).unwrap();
+        b.apply(BattleEvent::SkillEnded { op: "guard".into() }).unwrap();
+        assert!(close(op(&b.snapshot(), "guard").total_damage, 1000.0 + 14800.0 + 5000.0));
     }
 
     #[test]
@@ -370,21 +566,19 @@ mod tests {
 
     #[test]
     fn double_speed_doubles_game_time() {
-        let mut b = battle();
-        b.apply(deployed("guard")).unwrap();
+        let mut b = guard_fighting();
         b.apply(BattleEvent::SpeedChanged { speed: 2.0 }).unwrap();
         b.tick(5.0);
         let s = b.snapshot();
         assert!(close(s.game_time, 10.0));
-        assert!(close(op(&s, "guard").total_damage, 5000.0));
+        assert!(close(op(&s, "guard").total_damage, 12000.0));
         // DPS is per game second, so it doesn't change with speed.
-        assert!(close(op(&s, "guard").live_dps, 500.0));
+        assert!(close(op(&s, "guard").live_dps, 1200.0));
     }
 
     #[test]
     fn pause_stops_the_clock() {
-        let mut b = battle();
-        b.apply(deployed("guard")).unwrap();
+        let mut b = guard_fighting();
         b.tick(2.0);
         b.apply(BattleEvent::Paused).unwrap();
         b.tick(30.0);
@@ -392,24 +586,7 @@ mod tests {
         b.tick(1.0);
         let s = b.snapshot();
         assert!(close(s.game_time, 3.0));
-        assert!(close(op(&s, "guard").total_damage, 1500.0));
-    }
-
-    #[test]
-    fn skill_switches_profile_and_average_reflects_both() {
-        let mut b = battle();
-        b.apply(deployed("guard")).unwrap();
-        b.tick(10.0); // 10s * 500
-        b.apply(BattleEvent::SkillStarted { op: "guard".into() }).unwrap();
-        assert!(close(op(&b.snapshot(), "guard").live_dps, 1200.0));
-        b.tick(10.0); // 10s * 1200
-        b.apply(BattleEvent::SkillEnded { op: "guard".into() }).unwrap();
-        let s = b.snapshot();
-        let g = op(&s, "guard");
-        assert!(close(g.total_damage, 17000.0));
-        assert!(close(g.average_dps, 850.0));
-        assert!(close(g.time_skill, 10.0));
-        assert!(close(g.live_dps, 500.0));
+        assert!(close(op(&s, "guard").total_damage, 3600.0));
     }
 
     #[test]
@@ -425,28 +602,39 @@ mod tests {
         assert!(!g.deployed && !g.skill_active);
         assert!(close(g.total_damage, 1200.0));
 
-        // Redeploying continues from the previous total with the normal profile.
+        // Redeploying continues from the previous total, once a skill is on.
         b.apply(deployed("guard")).unwrap();
         b.tick(1.0);
-        assert!(close(op(&b.snapshot(), "guard").total_damage, 1700.0));
+        assert!(close(op(&b.snapshot(), "guard").total_damage, 1200.0));
+        b.apply(skill_on("guard")).unwrap();
+        b.tick(1.0);
+        assert!(close(op(&b.snapshot(), "guard").total_damage, 2400.0));
     }
 
     #[test]
-    fn proc_skill_is_averaged_into_normal_attacks() {
-        // Every 5th attack hits for 1200 instead of 500: (4 * 500 + 1200) / 5 = 640.
+    fn a_next_attack_skill_counts_each_time_it_goes_off() {
         let mut g = guard();
         g.proc_skill = Some(ProcSkill { profile: g.skill.clone(), every_attacks: 5.0 });
+        // Averaged over all attacks: (4 * 500 + 1200) / 5 = 640.
+        assert!(close(g.normal_dps(&ENEMY), 640.0));
         let mut b = Battle::new(ENEMY, vec![g]);
         b.apply(deployed("guard")).unwrap();
-        assert!(close(op(&b.snapshot(), "guard").live_dps, 640.0));
-        b.tick(10.0);
-        assert!(close(op(&b.snapshot(), "guard").total_damage, 6400.0));
+        for _ in 0..3 {
+            b.tick(5.0);
+            b.apply(skill_on("guard")).unwrap();
+            b.apply(BattleEvent::SkillEnded { op: "guard".into() }).unwrap();
+        }
+        let s = b.snapshot();
+        assert_eq!(op(&s, "guard").bursts, 3);
+        assert!(close(op(&s, "guard").total_damage, 3600.0));
     }
 
     #[test]
     fn burst_skill_deals_damage_once_without_activating() {
         let mut g = guard();
         g.burst = Some(AttackProfile { hits_per_attack: 3.0, ..g.skill.clone() });
+        let with = |when| ExtraHit { profile: AttackProfile { base_atk: 300.0, ..Default::default() }, when };
+        g.extras = vec![with(HitWhen::Start), with(HitWhen::Attack), with(HitWhen::End)];
         let mut b = Battle::new(ENEMY, vec![g]);
         b.apply(deployed("guard")).unwrap();
         b.apply(BattleEvent::SkillStarted { op: "guard".into() }).unwrap();
@@ -454,27 +642,41 @@ mod tests {
         let g = op(&s, "guard");
         assert!(!g.skill_active);
         assert_eq!(g.bursts, 1);
-        assert!(close(g.total_damage, 3600.0)); // 3 hits of 1200
-        assert!(close(g.live_dps, 500.0));
+        assert!(close(g.total_damage, 3900.0)); // 3 hits of 1200, 3 of 100
+        assert_eq!(g.live_dps, 0.0);
     }
 
     #[test]
     fn team_totals_sum_operators() {
-        let mut b = battle();
-        b.apply(deployed("guard")).unwrap();
+        let mut b = guard_fighting();
         b.apply(deployed("caster")).unwrap();
+        b.apply(skill_on("caster")).unwrap();
         b.tick(4.0);
         let s = b.snapshot();
-        assert!(close(s.team_live_dps, 700.0));
-        assert!(close(s.team_total_damage, 2800.0));
+        assert!(close(s.team_live_dps, 1400.0));
+        assert!(close(s.team_total_damage, 4.0 * (1400.0)));
+    }
+
+    #[test]
+    fn other_profiles_count_from_then_on() {
+        let mut b = Battle::new(ENEMY, vec![guard()]);
+        b.apply(deployed("guard")).unwrap();
+        b.apply(skill_on("guard")).unwrap();
+        b.tick(1.0);
+        let before = op(&b.snapshot(), "guard").total_damage;
+        let mut two = guard();
+        two.skill.targets = 2.0;
+        b.set_setups(&[OperatorSetup { id: "nobody".into(), ..guard() }, two]);
+        b.tick(1.0);
+        assert!(before > 0.0);
+        assert!(close(op(&b.snapshot(), "guard").total_damage, before * 3.0));
     }
 
     #[test]
     fn changing_enemy_changes_live_dps() {
-        let mut b = battle();
-        b.apply(deployed("guard")).unwrap();
+        let mut b = guard_fighting();
         b.apply(BattleEvent::EnemyChanged { enemy: Enemy { def: 600.0, res: 0.0 } }).unwrap();
-        assert!(close(op(&b.snapshot(), "guard").live_dps, 100.0));
+        assert!(close(op(&b.snapshot(), "guard").live_dps, 800.0));
     }
 
     #[test]
@@ -483,9 +685,10 @@ mod tests {
         b.apply(deployed("guard")).unwrap();
         b.apply(deployed("guard")).unwrap();
         b.apply(BattleEvent::SkillEnded { op: "guard".into() }).unwrap();
+        b.apply(skill_on("guard")).unwrap();
         b.apply(BattleEvent::Retreated { op: "caster".into() }).unwrap();
         b.tick(1.0);
-        assert!(close(b.snapshot().team_total_damage, 500.0));
+        assert!(close(b.snapshot().team_total_damage, 1200.0));
     }
 
     #[test]

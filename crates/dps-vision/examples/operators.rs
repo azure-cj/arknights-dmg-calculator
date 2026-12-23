@@ -4,9 +4,10 @@
 //!
 //! cargo run --release -p dps-vision --example operators -- <video> <fps> <start> <length> <operator id>...
 //!
-//! Avatars come from data/images/<id>.png (and <id>_e2.png when there is one).
+//! Avatars come from data/images: <id>.png, and <id>_e2.png and
+//! <id>_skin<name>.png where there are any.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use dps_vision::video::{Span, Video};
 use dps_vision::{Frame, Reader, Squad};
@@ -21,11 +22,9 @@ fn main() {
 
     let mut squad = Squad::new();
     for id in &a[4..] {
-        let mut pictures: Vec<Video> = [format!("{id}.png"), format!("{id}_e2.png")]
+        let mut pictures: Vec<Video> = avatars_of(&images, id)
             .iter()
-            .map(|f| images.join(f))
-            .filter(|p| p.exists())
-            .map(|p| Video::open(&p, Span::default()).unwrap())
+            .map(|p| Video::open(p, Span::default()).unwrap())
             .collect();
         assert!(!pictures.is_empty(), "no avatar for {id}");
         let frames: Vec<Frame> = pictures.iter_mut().map(|v| v.next_frame().unwrap().expect("an image").1).collect();
@@ -88,6 +87,20 @@ fn main() {
         }
     }
     println!("{frames} frames, {:.1} ms each to read", spent.as_secs_f64() * 1000.0 / frames.max(1) as f64);
+}
+
+/// The operator's avatars: `<id>.png`, `<id>_e2.png` when there is one, and
+/// a `<id>_skin<name>.png` for each skin.
+fn avatars_of(images: &Path, id: &str) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(images).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap());
+    let mut mine: Vec<String> = files
+        .filter(|f| {
+            let rest = f.strip_prefix(id).and_then(|rest| rest.strip_suffix(".png"));
+            rest.is_some_and(|rest| rest.is_empty() || rest == "_e2" || rest.starts_with("_skin"))
+        })
+        .collect();
+    mine.sort_unstable();
+    mine.iter().map(|f| images.join(f)).collect()
 }
 
 fn short(id: &str) -> &str {

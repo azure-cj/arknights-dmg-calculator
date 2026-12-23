@@ -10,15 +10,21 @@ use crate::model::{
     Effects, GameData, ModuleData, OperatorData, SkillData, SkillKind, SkillLevel, SpRecovery, TalentData,
     TalentUpgrade, FORMAT,
 };
+use crate::fixes;
 use crate::raw;
+use crate::stages::{self, EnemyDatabase, StageTable, ZoneTable};
 use crate::text::{self, Owner};
 
 pub const CHARACTER_TABLE: &str = "character_table.json";
 pub const SKILL_TABLE: &str = "skill_table.json";
 pub const UNIEQUIP_TABLE: &str = "uniequip_table.json";
 pub const BATTLE_EQUIP_TABLE: &str = "battle_equip_table.json";
-/// Every table the importer reads, as found under `gamedata/excel/`.
-pub const TABLES: [&str; 4] = [CHARACTER_TABLE, SKILL_TABLE, UNIEQUIP_TABLE, BATTLE_EQUIP_TABLE];
+pub const STAGE_TABLE: &str = "stage_table.json";
+pub const ZONE_TABLE: &str = "zone_table.json";
+pub const ENEMY_DATABASE: &str = "enemy_database.json";
+/// Every table the importer reads; [`crate::table_url`] says where from.
+pub const TABLES: [&str; 7] =
+    [CHARACTER_TABLE, SKILL_TABLE, UNIEQUIP_TABLE, BATTLE_EQUIP_TABLE, STAGE_TABLE, ZONE_TABLE, ENEMY_DATABASE];
 
 /// Skill parameters that don't change the operator's own damage output.
 const IGNORED_KEYS: &[&str] = &[
@@ -95,6 +101,10 @@ pub struct Tables {
     /// Module tables are optional; without them operators have no modules.
     pub uniequip: Option<raw::UniequipTable>,
     pub battle_equip: raw::BattleEquipTable,
+    /// Optional too: without them there's no stage or enemy to pick.
+    pub stages: Option<StageTable>,
+    pub zones: ZoneTable,
+    pub enemies: EnemyDatabase,
 }
 
 #[derive(Debug)]
@@ -142,6 +152,9 @@ impl Tables {
             skills: read_json(&dir.join(SKILL_TABLE))?,
             uniequip: read_optional(&dir.join(UNIEQUIP_TABLE))?,
             battle_equip: read_optional(&dir.join(BATTLE_EQUIP_TABLE))?.unwrap_or_default(),
+            stages: read_optional(&dir.join(STAGE_TABLE))?,
+            zones: read_optional(&dir.join(ZONE_TABLE))?.unwrap_or_default(),
+            enemies: read_optional(&dir.join(ENEMY_DATABASE))?.unwrap_or_default(),
         })
     }
 }
@@ -151,7 +164,7 @@ pub fn load_bundle(path: &Path) -> Result<GameData, LoadError> {
     read_json(path)
 }
 
-/// Converts every playable operator, sorted by name. Tokens, traps,
+/// Converts the stages, the enemies, and every playable operator, sorted by name. Tokens, traps,
 /// summons and unobtainable entries are skipped.
 pub fn convert(server: &str, tables: &Tables) -> GameData {
     let mut operators: Vec<OperatorData> = tables
@@ -161,7 +174,8 @@ pub fn convert(server: &str, tables: &Tables) -> GameData {
         .map(|(id, c)| convert_operator(id, c, tables))
         .collect();
     operators.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-    GameData { format: FORMAT, server: server.to_owned(), operators }
+    let stages = tables.stages.as_ref().map_or_else(Vec::new, |table| stages::stages(table, &tables.zones));
+    GameData { format: FORMAT, server: server.to_owned(), operators, stages, enemies: stages::enemies(&tables.enemies) }
 }
 
 fn is_playable(id: &str, c: &raw::Character) -> bool {
@@ -174,9 +188,19 @@ fn is_playable(id: &str, c: &raw::Character) -> bool {
 fn convert_operator(id: &str, c: &raw::Character, tables: &Tables) -> OperatorData {
     let description = strip_tags(c.description.as_deref().unwrap_or(""));
     let damage_type = damage_type_of(&description).unwrap_or(DamageType::Physical);
-    let deals_damage = !(c.profession == "MEDIC" && damage_type == DamageType::Physical)
-        && !description.to_lowercase().contains("does not attack")
-        && !description.contains("不攻击");
+    // "Normally does not attack" is about the time without a skill.
+    let lower = description.to_lowercase();
+    let never_attacks = (lower.contains("does not attack") && !lower.contains("normally does not attack"))
+        || (description.contains("不攻击") && !description.contains("通常不攻击"));
+    let deals_damage = !(c.profession == "MEDIC" && damage_type == DamageType::Physical) && !never_attacks;
+    let charged_atk_pct = c
+        .class_trait
+        .iter()
+        .filter(|_| c.sub_profession_id.as_deref() == Some("librator"))
+        .flat_map(|t| t.candidates.iter())
+        .filter_map(|v| v.blackboard.iter().find(|b| b.key == "atk"))
+        .map(|b| b.value)
+        .fold(0.0, f64::max);
     let trust_bonus = c
         .favor_key_frames
         .iter()
@@ -192,6 +216,7 @@ fn convert_operator(id: &str, c: &raw::Character, tables: &Tables) -> OperatorDa
         sub_profession: c.sub_profession_id.clone().unwrap_or_default(),
         damage_type,
         deals_damage,
+        charged_atk_pct,
         phases: c.phases.iter().map(|p| phase_stats(p, trust_bonus)).collect(),
         potentials: c.potential_ranks.iter().map(potential_bonus).collect(),
         skills: c.skills.iter().filter_map(|s| convert_skill(s, tables)).collect(),
@@ -468,7 +493,17 @@ fn convert_skill(cs: &raw::CharSkill, tables: &Tables) -> Option<SkillData> {
         name: last.name.clone(),
         unlock_elite: parse_phase(&cs.unlock_cond.phase),
         description: strip_tags(last.description.as_deref().unwrap_or("")),
-        levels: skill.levels.iter().map(convert_level).collect(),
+        levels: skill
+            .levels
+            .iter()
+            .map(|l| {
+                let mut level = convert_level(l);
+                if let Some(fix) = fixes::fix_for(id) {
+                    fix.apply(&mut level, &l.blackboard);
+                }
+                level
+            })
+            .collect(),
     })
 }
 
@@ -517,6 +552,10 @@ fn convert_level(l: &raw::SkillLevel) -> SkillLevel {
             _ => unhandled.push(b.key.clone()),
         }
     }
+    if l.skill_type == "PASSIVE" {
+        // When a passive counts is up to its text.
+        unhandled.push("passive".to_owned());
+    }
     unhandled.sort();
     unhandled.dedup();
 
@@ -535,6 +574,12 @@ fn convert_level(l: &raw::SkillLevel) -> SkillLevel {
         SkillKind::Burst
     };
 
+    // Some skills that start with the placing keep their time in a parameter.
+    let duration = match l.blackboard.iter().find(|b| b.key == "duration") {
+        Some(b) if kind == SkillKind::Passive && l.duration <= 0.0 => b.value,
+        _ => l.duration,
+    };
+
     let sp_recovery = match l.sp_data.sp_type.as_str() {
         "INCREASE_WITH_TIME" => SpRecovery::Time,
         "INCREASE_WHEN_ATTACK" => SpRecovery::Attack,
@@ -548,10 +593,13 @@ fn convert_level(l: &raw::SkillLevel) -> SkillLevel {
         sp_recovery,
         sp_cost: l.sp_data.sp_cost,
         init_sp: l.sp_data.init_sp,
-        duration: l.duration,
+        duration,
         ammo,
         damage_type: damage_type_of(&strip_tags(l.description.as_deref().unwrap_or(""))),
         effects: e,
+        extras: Vec::new(),
+        on_placing: false,
+        no_attack: false,
         unhandled,
     }
 }

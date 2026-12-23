@@ -109,6 +109,9 @@ pub struct Character {
     pub sub_profession_id: Option<String>,
     #[serde(default)]
     pub is_not_obtainable: bool,
+    /// The class trait, with its numbers.
+    #[serde(default, rename = "trait")]
+    pub class_trait: Option<Talent>,
     #[serde(default)]
     pub phases: List<Phase>,
     #[serde(default)]

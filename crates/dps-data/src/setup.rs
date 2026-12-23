@@ -189,13 +189,13 @@ impl OperatorData {
             base_atk: stats.atk,
             base_interval: stats.base_attack_time,
             aspd: stats.attack_speed,
-            damage_mult: if self.deals_damage { 1.0 } else { 0.0 },
             ..AttackProfile::default()
         };
 
         // Talents: `normal` is how the operator attacks with no skill active,
         // `skill_base` the starting point while a skill is active.
         let (mut normal, mut skill_base) = (base.clone(), base);
+        skill_base.atk_pct += self.charged_atk_pct;
         for (i, talent) in self.unlocked_talents(c) {
             let (outside_skill, during_skill) = talent.when.counts(c.talents_on.contains(&i));
             if outside_skill {
@@ -215,9 +215,19 @@ impl OperatorData {
         };
 
         if let Some((_, level)) = self.chosen_skill(c)? {
+            let mut on = level.apply(&skill_base, c.targets);
+            setup.extras = level.extra_hits(&on, c.targets);
+            if level.no_attack {
+                on.damage_mult = 0.0;
+            }
             match level.kind {
                 SkillKind::Timed | SkillKind::Ammo | SkillKind::Passive => {
-                    setup.skill = level.apply(&skill_base, c.targets);
+                    setup.skill = on;
+                    // One without a time limit never turns on, so like normal
+                    // attacks it isn't counted.
+                    if level.kind == SkillKind::Passive && level.duration > 0.0 {
+                        setup.passive_for = Some(level.duration);
+                    }
                 }
                 SkillKind::Proc => {
                     // Attack-charged: the skill fires on the attack after `sp_cost`
@@ -229,8 +239,18 @@ impl OperatorData {
                     let profile = level.apply(&setup.normal, c.targets);
                     setup.proc_skill = Some(ProcSkill { profile, every_attacks: every.max(1.0) });
                 }
-                SkillKind::Burst => setup.burst = Some(level.apply(&skill_base, c.targets)),
+                SkillKind::Burst => {
+                    setup.burst = Some(on);
+                    setup.burst_on_placing = level.on_placing;
+                }
                 SkillKind::Utility => {}
+            }
+        }
+        if !self.deals_damage {
+            // Healers and such: only what their skills deal besides attacks.
+            let attacks = [Some(&mut setup.normal), Some(&mut setup.skill), setup.burst.as_mut(), setup.proc_skill.as_mut().map(|p| &mut p.profile)];
+            for profile in attacks.into_iter().flatten() {
+                profile.damage_mult = 0.0;
             }
         }
         Ok(setup)

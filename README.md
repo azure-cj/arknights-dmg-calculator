@@ -1,6 +1,6 @@
 # Arknights Live DPS Overlay
 
-Shows estimated live DPS for each deployed operator while you play a stage
+Shows estimated live skill DPS for each deployed operator while you play a stage
 or run auto-deploy. It works on an **Android phone** and on **PC** (emulator,
 or a phone mirrored to the PC).
 
@@ -10,12 +10,16 @@ or a phone mirrored to the PC).
 > reads the screen to see who is deployed, whose skill is on and how fast the
 > game is running. It then works out each operator's theoretical DPS for that
 > state from the game's own data.
+>
+> **Only skills are counted.** Nothing on screen says whether an operator has
+> anyone to hit, so normal attacks would be counted for operators that just
+> stand there. An operator deals 0 until its skill is on.
 
 ## How it fits together
 
 ```
  game tables ─▶ akdata export ─▶ operators.json ─┐
- (excel/*.json)  (dps-data)     (bundle, ~5.5 MB) │ OperatorData + player's BuildChoice
+ (excel/*.json)  (dps-data)     (bundle, ~7 MB) │ OperatorData + player's BuildChoice
                                                   ▼
                 ┌──────────── dps-core (Rust, shared) ────────────┐
  screen frames ─▶ screen reader ─▶ BattleEvent ─▶ Battle tracker ─▶ BattleSnapshot ─▶ overlay
@@ -68,7 +72,7 @@ What that page says and its pictures are in `.github/release`.
    Releases page, then **Live DPS for Android (test build)**.
 2. Download `LiveDPS.apk` and open it. Android asks once to allow installs
    from the browser.
-3. On first launch the app downloads the game data (about 2.5 MB) from
+3. On first launch the app downloads the game data (about 4 MB) from
    ArknightsAssets/ArknightsGamedata. Avatars come from arknights.wiki.gg as
    operators are shown. Neither is packed into the APK.
 
@@ -144,7 +148,7 @@ turn screen sharing off then.
 ## Try it
 
 ```bash
-cargo run --release -p akdata -- fetch --server en    # ~50 MB into data/en/
+cargo run --release -p akdata -- fetch --server en    # ~90 MB into data/en/
 cargo run --release -p akdata -- export --server en   # writes data/en/operators.json
 cargo run --release -p akdata -- images               # ~30 MB of avatars into data/images/
 cargo run --release -p akdata -- show Exusiai --def 300
@@ -157,9 +161,9 @@ Stats    HP 1673  ATK 630  DEF 161  RES 0  interval 1.00s  ASPD 100
 Enemy    DEF 300  RES 0
 
 Normal attack          412 DPS   (368 per hit, every 0.89s)
- S1 Charging Mode              779 DPS averaged into normal attacks   [next-attack M3, 4 SP per attack, auto]
+ S1 Charging Mode             2005 damage per use   [next-attack M3, 4 SP per attack, auto]
  S2 Shooting Mode             2396 DPS while active (15s)   [timed M3, 35 SP per second]
->S3 Overloading Mode          2734 DPS while active (15s)   [timed M3, 30 SP per second, auto]
+>S3 Overloading Mode          3120 DPS while active (15s)   [timed M3, 30 SP per second, auto]
 
 Talents
   1 Fast Cartridge           always on
@@ -174,9 +178,12 @@ Talents
 (situational talents to count), `--def` and `--res`. Run `akdata --help` for
 details. Servers: `en`, `cn`, `jp`, `kr`, `tw`.
 
-`images` looks up each operator's avatar on the wiki by English name
-(`Exusiai icon.png`, `Exusiai Elite 2 icon.png`) and saves them by operator
-id: `data/images/char_103_angel.png` and `char_103_angel_e2.png`.
+`images` looks up each operator's avatars on the wiki by English name
+(`Exusiai icon.png`, `Exusiai Elite 2 icon.png`, `Exusiai Skin 1 icon.png`)
+and saves them by operator id: `data/images/char_103_angel.png`,
+`char_103_angel_e2.png` and `char_103_angel_skin1.png`. Every skin the wiki
+has is fetched. The app does the same for the operators in your squad, and
+looks for new skins again after a week.
 `data/images/index.json` lists what was found; use
 `OperatorImages::for_elite` to pick the right one for a build. Files already
 downloaded are skipped, so re-running it only fetches new operators. Avatars
@@ -205,18 +212,55 @@ into one of three groups:
 - **Unhandled:** anything else. It's listed on the skill, and the skill's
   numbers are marked approximate (`~` in `akdata show`).
 
+That alone is right for about half of the skills. The others deal extra
+hits, damage over time or a blast at the end, or use a parameter in their own
+way. `crates/dps-data/src/fixes/skills.json` says how, by skill id and in
+terms of the game's own parameters, so a fix holds at every skill level (the
+format is described in `fixes.rs`). Each skill's official text was read
+against its numbers for this, twice. A fix can carry a note on what still
+isn't counted; such a skill is shown as approximate.
+
 The skill's type decides how the tracker uses it:
 
 | Kind | Example | Tracker behaviour |
 |---|---|---|
 | Timed / ammo | Exusiai S3, Fuze S1 | Skill profile applies while the skill bar is active |
-| Next-attack | Kroos S1, Power Strike | Averaged into normal attacks (1 in `SP cost + 1` attacks) |
-| Instant | Ch'en S3 | One burst of damage each time it's used |
-| Passive | Utage S2 | Effect applied while marked active; approximate |
+| Next-attack | Kroos S1, Power Strike | One hit each time it goes off, seen from the skill bar emptying |
+| Instant | Ch'en S3 | One burst of damage each time it's used, or on placing for skills that strike then (Projekt Red S2) |
+| Passive | Utage S2 | Counts from placing, for as long as the skill says. One without a time limit never turns on, so it isn't counted |
 | Utility | heals, DP gain | No change |
 
-With the current EN data, 453 of 920 skills (49%) are fully modeled. The
-rest are flagged as approximate and are candidates for per-operator overrides.
+With the current EN data, 597 of 920 skills (65%) are fully modeled; most of
+the others carry a note on something small that's left out, such as a
+summon's own damage, elemental damage, or a bonus that depends on the enemy.
+How a skill changes the attack interval isn't in the game's data in full
+(seconds for some skills, a percentage for others), so each was looked up on
+the wiki.
+
+## Stages and enemies
+
+Damage is worked out against one enemy. Pick a stage by its code or name,
+then its boss or any other enemy in it; or search for an enemy by name; or
+type DEF and RES yourself. It can be changed during a battle, and counts from
+then on. An attack that hits several enemies counts once for a picked one.
+
+The screen doesn't say who is being hit, so the app can't tell damage to the
+boss from damage to others: it takes the picked enemy to be the target of
+every skill.
+
+26 bosses change their DEF or RES during the fight, like Patriot (1,500 DEF in
+his first form, 500 in his second). They're listed once per form, and buttons
+switch between the forms while live. The app can't see the change, so the
+player taps it. Which talent makes a form is written by hand in
+`crates/dps-data/src/fixes/forms.json`; the numbers come from the game data.
+
+The bundle has every stage's code and name and every enemy's usual stats.
+Which enemies a stage has is read from the stage's own file, about 50 KB,
+fetched when it's first picked. The file can give an enemy other stats than
+usual, and its rules for Challenge Mode are applied: DEF +10%, say, or a
+stronger enemy in another's place. The code is in
+`crates/dps-data/src/stages.rs`. Of 3,112 stages, 2,818 have a file; the
+others are from old events, and the app says so.
 
 ## How talents are read
 
@@ -231,7 +275,7 @@ decides when it counts:
 |---|---|---|
 | Always | Exusiai: ASPD +12 | In every number |
 | During skills | Kirin R Yato: ATK +13% while the skill is active | Only in skill numbers |
-| Outside skills | Fiammetta: ASPD +27 while no skill is active | Only in normal attacks |
+| Outside skills | Fiammetta: ASPD +27 while no skill is active | Only in the normal attack figure, which isn't counted live |
 | Situational | Absinthe: +24% damage to enemies below 40% HP | Only when switched on |
 | Teammates only | Raidian: buffs summons | Never (team buffs come later) |
 
@@ -433,7 +477,7 @@ in-game overlay isn't possible there.
 - When a talent counts is read from its English text, so an unusual wording
   can put a talent in the wrong group.
 - Team buffs from other operators aren't applied yet.
-- Live mode on Android hasn't been tried on a phone yet. If a health bar is
+- Live mode on Android has only had a first try on a phone. If a health bar is
   under the panel, that operator's skill can't be read: move the panel to the
   other side.
 - On PC, live mode reads the inside of one window. The game has to fill it (black
@@ -447,8 +491,8 @@ in-game overlay isn't possible there.
   operators already on the field aren't followed until they're placed again.
 - A new try of a stage started within ten seconds of the last one is added
   to it, until **New battle** is pressed.
-- A card showing a skin is only recognised if that skin's avatar was added.
-  The app has base and Elite 2 art so far.
+- A skin is recognised once the wiki has its avatar. Amiya's Guard and Medic
+  forms aren't in the operator data, so they aren't recognised.
 - Skills are followed for operators the reader saw being placed. If it
   starts in the middle of a battle, those already on the field are left out.
 - An operator whose bars are hidden when it lands is waited for, for about
@@ -458,17 +502,22 @@ in-game overlay isn't possible there.
 - Auto-deploy hasn't been checked on a recording: the reader has only seen
   stages played by hand. Operators placed with no dimming are matched to
   the first new bars since their card was last seen.
-- Operators are read about ten times a second; the reader's waiting times
-  are counted in readings.
+- Operators are read about ten times a second, with an extra look in between
+  when a skill bar seems to change; the reader's waiting times are counted
+  in readings.
 - Something covering the deploy bar for a while (on recordings, burned-in
   subtitles) can hold events back by a second or two. Over a cooldown card
   it can look like the operator was placed again, until the card shows
   again.
-- The tracker assumes a deployed operator is always attacking. It can't see
-  idle time between waves, so totals run high on stages with gaps.
-- DPS is calculated against one chosen enemy (DEF/RES), not whichever enemy
-  each operator is actually hitting.
-- About half of all skills need per-operator overrides to be exact (see above).
+- Damage outside skills isn't counted. While a skill is on, the operator is
+  taken to be hitting something the whole time, so a skill used with no
+  enemy in range still counts.
+- DPS is calculated against one chosen enemy, not whichever enemy each
+  operator is actually hitting. A boss's new form counts once the player taps
+  it. Other changes to an enemy's DEF or RES in the fight aren't followed: ones
+  that build up bit by bit, or come from the map. Integrated Strategies stages
+  aren't in the stage list.
+- About a third of all skills are approximate (see above).
 
 ## Data and credits
 

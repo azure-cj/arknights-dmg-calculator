@@ -1,7 +1,7 @@
 //! The numbers the screens show for one operator and build. Mirrors what
 //! `akdata show` prints.
 
-use dps_core::{DamageType, Enemy};
+use dps_core::{DamageType, Enemy, HitWhen, OperatorSetup};
 use dps_data::{BuildChoice, OperatorData, SkillKind, SkillLevel, SpRecovery, TalentUpgrade, TalentWhen};
 use serde::Serialize;
 
@@ -168,7 +168,7 @@ pub fn compute(op: &OperatorData, c: &BuildChoice, enemy: &Enemy) -> Result<Repo
     let gaps = talent_gaps(op, c);
     let normal_approx = gaps.normal && op.deals_damage;
     let skills: Vec<SkillRow> = (0..op.skills.len()).map(|i| skill_row(op, c, enemy, i, gaps)).collect();
-    let headline = headline(op, c, normal_dps, normal_approx, &skills);
+    let headline = headline(op, c, &skills);
     Ok(Report {
         stats: Stats {
             hp: stats.max_hp,
@@ -300,44 +300,51 @@ fn skill_row(op: &OperatorData, c: &BuildChoice, enemy: &Enemy, index: usize, ga
 
     row.kind = kind_name(l.kind);
     row.detail = describe(l, level);
-    // Next-attack skills are averaged into normal attacks; the rest build on
-    // the during-skill numbers.
+    // Next-attack skills build on normal attacks; the rest on the
+    // during-skill numbers.
     let talent_gap = if l.kind == SkillKind::Proc { gaps.normal } else { gaps.skill };
-    row.approx = !l.unhandled.is_empty() || l.kind == SkillKind::Passive || talent_gap;
-    if !op.deals_damage {
+    row.approx = !l.unhandled.is_empty() || talent_gap;
+    let (value, unit) = match l.kind {
+        SkillKind::Timed | SkillKind::Ammo => (Some(while_on(&setup, l, enemy)), "DPS while on"),
+        SkillKind::Passive if l.duration > 0.0 => (Some(while_on(&setup, l, enemy)), "DPS after placing"),
+        SkillKind::Passive => (None, "always on, not counted"),
+        SkillKind::Proc | SkillKind::Burst => (setup.burst_damage(enemy), "damage per use"),
+        SkillKind::Utility => (None, "no damage change"),
+    };
+    if !op.deals_damage && value.is_none_or(|v| v <= 0.0) {
         row.unit = "heals or supports, not counted".into();
         row.approx = false;
         return row;
     }
-    let (value, unit) = match l.kind {
-        SkillKind::Timed | SkillKind::Ammo => (Some(setup.skill_dps(enemy)), "DPS while on"),
-        SkillKind::Passive => (Some(setup.skill_dps(enemy)), "DPS with effect on"),
-        SkillKind::Proc => (Some(setup.normal_dps(enemy)), "DPS, averaged"),
-        SkillKind::Burst => (setup.burst_damage(enemy), "damage per use"),
-        SkillKind::Utility => (None, "no damage change"),
-    };
     row.value = value;
     row.unit = unit.into();
     row
 }
 
-fn headline(op: &OperatorData, c: &BuildChoice, normal_dps: f64, normal_approx: bool, skills: &[SkillRow]) -> Headline {
-    if !op.deals_damage {
-        let label = if op.profession == "MEDIC" { "Healer" } else { "No damage" };
-        return Headline { value: None, label: label.into(), approx: false };
-    }
+/// DPS while the skill is on, with what it deals at once at its start and
+/// end spread over its time.
+fn while_on(setup: &OperatorSetup, l: &SkillLevel, enemy: &Enemy) -> f64 {
+    let once = setup.once_damage(HitWhen::Start, enemy) + setup.once_damage(HitWhen::End, enemy);
+    setup.skill_dps(enemy) + if l.duration > 0.0 { once / l.duration } else { 0.0 }
+}
+
+fn headline(op: &OperatorData, c: &BuildChoice, skills: &[SkillRow]) -> Headline {
     if let Some((i, row)) = c.skill.and_then(|i| skills.get(i).map(|row| (i, row))) {
         if let Some(value) = row.value {
             let slot = format!("S{}", i + 1);
             let label = match row.kind {
-                "instant" => format!("per {slot} use"),
-                "next-attack" => format!("{slot} DPS, averaged"),
+                "instant" | "next-attack" => format!("per {slot} use"),
                 _ => format!("{slot} DPS"),
             };
             return Headline { value: Some(value), label, approx: row.approx };
         }
     }
-    Headline { value: Some(normal_dps), label: "normal DPS".into(), approx: normal_approx }
+    if !op.deals_damage {
+        let label = if op.profession == "MEDIC" { "Healer" } else { "No damage" };
+        return Headline { value: None, label: label.into(), approx: false };
+    }
+    // Only skills count.
+    Headline { value: None, label: "No skill damage".into(), approx: false }
 }
 
 fn kind_name(kind: SkillKind) -> &'static str {

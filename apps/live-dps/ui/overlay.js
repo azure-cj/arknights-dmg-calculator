@@ -22,7 +22,7 @@ function clock(seconds) {
 }
 
 const NOTES = {
-  looking: 'Looking for a battle',
+  looking: 'Waiting for the stage to start',
   away: 'No battle on screen',
 };
 
@@ -54,12 +54,12 @@ function draw(update) {
   for (const o of seen) {
     const row = rows.get(o.id);
     row.node.className = o.skill_active ? 'skill' : o.deployed ? '' : 'off';
-    row.dps.textContent = o.deployed ? integer.format(Math.round(o.live_dps)) : '–';
+    row.dps.textContent = o.skill_active ? integer.format(Math.round(o.live_dps)) : '–';
     row.sum.textContent = short(o.total_damage);
   }
 
   let note = NOTES[update.screen] || '';
-  if (inBattle && !seen.length) note = 'No operator placed yet';
+  if (inBattle && !seen.length) note = 'Place an operator';
   $('note').textContent = note;
   const footer = document.querySelector('footer');
   footer.hidden = !seen.length;

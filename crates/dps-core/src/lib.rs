@@ -10,13 +10,13 @@
 //! and both render the same [`BattleSnapshot`].
 //!
 //! All numbers are *estimates*: the game shows no damage numbers, so the
-//! tracker multiplies theoretical DPS by the time each operator spends
-//! deployed, assuming it always has a target.
+//! tracker multiplies theoretical DPS by the time each operator's skill is
+//! on, assuming it always has a target. Normal attacks aren't counted.
 
 pub mod battle;
 pub mod damage;
 pub mod stats;
 
-pub use battle::{Battle, BattleError, BattleEvent, BattleSnapshot, OperatorSetup, OperatorSnapshot, ProcSkill};
+pub use battle::{Battle, BattleError, BattleEvent, BattleSnapshot, ExtraHit, HitWhen, OperatorSetup, OperatorSnapshot, ProcSkill};
 pub use damage::{AttackProfile, DamageType, Enemy};
 pub use stats::{Attributes, Build, PhaseStats};

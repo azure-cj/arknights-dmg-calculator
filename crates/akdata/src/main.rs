@@ -5,12 +5,13 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use dps_core::Enemy;
-use dps_data::images::{self, TITLES_PER_QUERY};
+use dps_data::images::{self, SkinImage};
 use dps_data::{
     convert, load_bundle, table_url, BuildChoice, GameData, ImageIndex, ImageKind, ModuleChoice, OperatorData,
-    SkillKind, SkillLevel, SpRecovery, Tables, TalentUpgrade, TalentWhen, FORMAT, SERVERS, TABLES,
+    OperatorImages, SkillKind, SkillLevel, SpRecovery, Tables, TalentUpgrade, TalentWhen, FORMAT, SERVERS, TABLES,
 };
 
 const BUNDLE: &str = "operators.json";
@@ -24,13 +25,15 @@ akdata - Arknights game data for the live DPS overlay
 USAGE:
   akdata fetch  [--server en] [--dir data]
   akdata export [--server en] [--dir data]
-  akdata images [--dir data]
+  akdata images [operator...] [--dir data]
   akdata show <operator> [options]
 
   fetch   download the game tables into <dir>/<server>/
   export  convert them into <dir>/<server>/operators.json, the bundle the apps load
-  images  download operator avatars from arknights.wiki.gg into <dir>/images/
-          (needs the English data; files already there are kept)
+  images  download operator avatars, skins included, from arknights.wiki.gg into
+          <dir>/images/ (needs the English data; files already there are kept).
+          Name operators by full name or id to fetch only theirs; all of them
+          take a quarter of an hour, as the wiki is asked once a second
   show    print an operator's stats and DPS (reads the bundle, or the tables if
           there's no bundle yet)
 
@@ -123,7 +126,7 @@ fn run(raw: Vec<String>) -> Result<(), String> {
             if server != "en" {
                 return Err("images are looked up by English name, so they use the en data; drop --server".into());
             }
-            fetch_images(&base)
+            fetch_images(&base, &args.positional)
         }
         "show" => show(&server, &dir, args),
         other => Err(format!("unknown command `{other}`; run `akdata --help`")),
@@ -174,6 +177,7 @@ fn export(server: &str, dir: &Path) -> Result<(), String> {
 
     println!("Wrote {} ({:.1} MB)", path.display(), json.len() as f64 / 1e6);
     println!("  {} operators, {} skills, {} modules", data.operators.len(), skills.len(), modules);
+    println!("  {} stages, {} enemies", data.stages.len(), data.enemies.len());
     println!(
         "  skills fully modeled: {exact} of {} ({:.0}%); the rest are approximate",
         skills.len(),
@@ -198,92 +202,123 @@ fn export(server: &str, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Downloads each operator's wiki avatars into `<base>/images/` and writes
-/// `index.json` listing them. Avatars already on disk aren't downloaded again.
-fn fetch_images(base: &Path) -> Result<(), String> {
+/// The wiki is a community site: one request, then this long a pause.
+const PAUSE: Duration = Duration::from_secs(1);
+
+/// Downloads the operators' wiki avatars, skins included, into
+/// `<base>/images/` and lists them in `index.json`. `only` names the
+/// operators, by full name or id; empty means everyone. Avatars already on
+/// disk aren't downloaded again.
+fn fetch_images(base: &Path, only: &[String]) -> Result<(), String> {
     let data = load_data("en", &base.join("en"))?;
     let out = base.join(IMAGES_DIR);
     fs::create_dir_all(&out).map_err(|e| format!("can't create {}: {e}", out.display()))?;
 
-    // Every avatar to look for. Elite 2 art only exists for operators that can promote twice.
-    let wanted: Vec<(&OperatorData, ImageKind, String)> = data
-        .operators
-        .iter()
-        .flat_map(|op| {
-            ImageKind::ALL
-                .into_iter()
-                .filter(|k| *k == ImageKind::Icon || op.phases.len() > 2)
-                .map(move |k| (op, k, k.wiki_title(&op.name)))
-        })
-        .collect();
+    let operators: Vec<&OperatorData> = if only.is_empty() {
+        data.operators.iter().collect()
+    } else {
+        only.iter()
+            .map(|who| {
+                let found = data.operators.iter().find(|op| op.id == *who || op.name.eq_ignore_ascii_case(who));
+                found.ok_or_else(|| format!("no operator is called `{who}`"))
+            })
+            .collect::<Result<_, _>>()?
+    };
 
-    println!("Asking arknights.wiki.gg for {} avatars of {} operators...", wanted.len(), data.operators.len());
-    let mut urls: HashMap<String, Option<String>> = HashMap::new();
-    for chunk in wanted.chunks(TITLES_PER_QUERY) {
-        let titles: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
-        let url = images::imageinfo_url(&titles);
-        let body = ureq::get(&url)
-            .set("User-Agent", USER_AGENT)
-            .call()
-            .map_err(|e| format!("asking the wiki: {e}"))?
-            .into_string()
-            .map_err(|e| format!("reading the wiki's answer: {e}"))?;
-        urls.extend(images::parse_imageinfo(&body).map_err(|e| format!("reading the wiki's answer: {e}"))?);
-    }
+    // What an earlier run found for the others stays listed.
+    let path = out.join(IMAGE_INDEX);
+    let mut index: ImageIndex =
+        fs::read(&path).ok().and_then(|json| serde_json::from_slice(&json).ok()).unwrap_or_default();
+    index.source = "https://arknights.wiki.gg".into();
 
-    let mut index = ImageIndex { source: "https://arknights.wiki.gg".into(), ..Default::default() };
+    println!("Asking arknights.wiki.gg for the avatars of {} operators...", operators.len());
     let (mut kept, mut downloaded, mut bytes) = (0usize, 0usize, 0u64);
     let mut missing: Vec<&str> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
-    for (op, kind, title) in &wanted {
-        let Some(url) = urls.get(title).cloned().flatten() else {
-            if *kind == ImageKind::Icon {
-                missing.push(&op.name);
+    for op in &operators {
+        // Elite 2 art only exists for operators that can promote twice.
+        let kinds: Vec<ImageKind> =
+            ImageKind::ALL.into_iter().filter(|k| *k == ImageKind::Icon || op.phases.len() > 2).collect();
+        let (urls, skins) = match ask(op, &kinds) {
+            Ok(answer) => answer,
+            Err(e) => {
+                failed.push(format!("{}: {e}", op.name));
+                continue;
             }
-            continue;
         };
-        let file = kind.file_name(&op.id);
-        let dest = out.join(&file);
-        if dest.exists() {
-            kept += 1;
-        } else {
-            match download(&url, &dest) {
+
+        // Fetches one avatar unless it's there; its file name if it is now.
+        let mut fetch = |file: String, url: &str| -> Option<String> {
+            let dest = out.join(&file);
+            if dest.exists() {
+                kept += 1;
+                return Some(file);
+            }
+            let result = download(url, &dest);
+            std::thread::sleep(PAUSE);
+            match result {
                 Ok(n) => {
                     downloaded += 1;
                     bytes += n;
+                    Some(file)
                 }
                 Err(e) => {
-                    failed.push(format!("{} ({title}): {e}", op.name));
-                    continue;
+                    failed.push(format!("{} ({file}): {e}", op.name));
+                    None
                 }
             }
+        };
+        let mut found = OperatorImages::default();
+        for (kind, url) in kinds.into_iter().zip(urls) {
+            match url {
+                Some(url) => found.set(kind, fetch(kind.file_name(&op.id), &url)),
+                None if kind == ImageKind::Icon => missing.push(&op.name),
+                None => {}
+            }
         }
-        index.operators.entry(op.id.clone()).or_default().set(*kind, Some(file));
+        found.skins = skins.iter().filter_map(|s| fetch(images::skin_file_name(&op.id, &s.skin), &s.url)).collect();
+        index.operators.insert(op.id.clone(), found);
     }
 
-    let path = out.join(IMAGE_INDEX);
     let json = serde_json::to_vec_pretty(&index).map_err(|e| e.to_string())?;
     fs::write(&path, json).map_err(|e| format!("can't write {}: {e}", path.display()))?;
 
-    let e2 = index.operators.values().filter(|i| i.elite2_icon.is_some()).count();
     println!(
-        "Avatars for {} of {} operators ({e2} with Elite 2 art) in {}",
+        "{} lists avatars for {} of {} operators ({} with Elite 2 art) and {} skins",
+        path.display(),
         index.operators.values().filter(|i| i.icon.is_some()).count(),
         data.operators.len(),
-        out.display()
+        index.operators.values().filter(|i| i.elite2_icon.is_some()).count(),
+        index.operators.values().map(|i| i.skins.len()).sum::<usize>()
     );
     println!("  downloaded {downloaded} files ({:.1} MB), {kept} were already there", bytes as f64 / 1e6);
     if !missing.is_empty() {
         println!("  no avatar on the wiki for: {}", missing.join(", "));
     }
     if !failed.is_empty() {
-        println!("  {} downloads failed; run again to retry:", failed.len());
+        println!("  {} requests failed; run again to retry:", failed.len());
         for f in failed.iter().take(10) {
             println!("    {f}");
         }
     }
     println!("The art belongs to Hypergryph/Yostar; keep it on your device rather than in the repo.");
     Ok(())
+}
+
+/// Asks the wiki where an operator's avatars are: one address (if there is
+/// one) for each of `kinds`, and the skins.
+fn ask(op: &OperatorData, kinds: &[ImageKind]) -> Result<(Vec<Option<String>>, Vec<SkinImage>), String> {
+    let titles: Vec<String> = kinds.iter().map(|k| k.wiki_title(&op.name)).collect();
+    let answer = ureq::get(&images::avatars_url(&op.name, &titles)).set("User-Agent", USER_AGENT).call();
+    std::thread::sleep(PAUSE);
+    let body = answer
+        .map_err(|e| format!("asking the wiki: {e}"))?
+        .into_string()
+        .map_err(|e| format!("reading the wiki's answer: {e}"))?;
+    let unreadable = |e| format!("reading the wiki's answer: {e}");
+    let mut urls = images::parse_imageinfo(&body).map_err(unreadable)?;
+    let skins = images::parse_skins(&body, &op.name).map_err(unreadable)?;
+    Ok((titles.iter().map(|t| urls.remove(t).flatten()).collect(), skins))
 }
 
 /// Downloads `url` to `dest` via a `.part` file, returning the size.
@@ -497,9 +532,11 @@ fn print_operator(op: &OperatorData, c: &BuildChoice, enemy: &Enemy) -> Result<(
                 s.skill_dps(enemy),
                 l.ammo.map_or("?".into(), |a| a.to_string())
             ),
-            SkillKind::Passive => format!("{:>7.0} DPS with effect on", s.skill_dps(enemy)),
-            SkillKind::Proc => format!("{:>7.0} DPS averaged into normal attacks", s.normal_dps(enemy)),
-            SkillKind::Burst => format!("{:>7.0} damage per use", s.burst_damage(enemy).unwrap_or(0.0)),
+            SkillKind::Passive if l.duration > 0.0 => {
+                format!("{:>7.0} DPS for {}s after placing", s.skill_dps(enemy), l.duration)
+            }
+            SkillKind::Passive => "      - always on, not counted live".to_string(),
+            SkillKind::Proc | SkillKind::Burst => format!("{:>7.0} damage per use", s.burst_damage(enemy).unwrap_or(0.0)),
             SkillKind::Utility => "      - no damage change".to_string(),
         };
         let charge = if l.sp_cost > 0.0 {

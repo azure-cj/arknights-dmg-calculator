@@ -38,7 +38,8 @@ pub fn panel(update: &Update, wanted: bool, right: bool) -> Panel {
         .filter(|o| o.deployed || o.time_deployed > 0.0)
         .map(|o| Row {
             name: o.name.clone(),
-            dps: if o.deployed { grouped(o.live_dps) } else { "–".into() },
+            // Only a skill that's on counts.
+            dps: if o.skill_active { grouped(o.live_dps) } else { "–".into() },
             sum: short(o.total_damage),
             skill: o.skill_active,
             off: !o.deployed,
@@ -50,9 +51,9 @@ pub fn panel(update: &Update, wanted: bool, right: bool) -> Panel {
         _ => "Live DPS".into(),
     };
     let note = match update.screen {
-        Screen::Looking => "Looking for a battle",
+        Screen::Looking => "Waiting for the stage to start",
         Screen::Away => "No battle on screen",
-        _ if rows.is_empty() => "No operator placed yet",
+        _ if rows.is_empty() => "Place an operator",
         _ => "",
     };
     Panel {
@@ -139,14 +140,14 @@ mod tests {
         assert!(p.visible && !p.right);
         assert_eq!((p.state.as_str(), p.team.as_str(), p.note.as_str()), ("2×  1:06", "3,000 /s", ""));
         let row = |name: &str, dps: &str, sum: &str, skill, off| Row { name: name.into(), dps: dps.into(), sum: sum.into(), skill, off };
-        assert_eq!(p.rows, [row("Amiya", "3,000", "198.0k", true, false), row("Blaze", "–", "66.0k", false, true)]);
+        assert_eq!(p.rows, [row("Amiya", "3,000", "198.0k", true, false), row("Blaze", "–", "0", false, true)]);
     }
 
     #[test]
     fn after_the_battle_the_total_stays() {
         let p = panel(&update(Screen::Away), true, true);
         assert!(p.visible && p.right);
-        assert_eq!((p.state.as_str(), p.team.as_str(), p.note.as_str()), ("Live DPS", "264.0k", "No battle on screen"));
+        assert_eq!((p.state.as_str(), p.team.as_str(), p.note.as_str()), ("Live DPS", "198.0k", "No battle on screen"));
     }
 
     #[test]

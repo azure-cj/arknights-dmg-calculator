@@ -52,7 +52,7 @@ class ScreenService : Service() {
         private const val BETWEEN_PICTURES = 30L
 
         /** How often the panel is looked after. */
-        private const val PANEL_EVERY = 250L
+        private const val PANEL_EVERY = 60L
 
         private var request: Request? = null
 

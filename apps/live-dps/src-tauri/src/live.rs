@@ -9,14 +9,14 @@
 //! screen), it says so with `live-stopped`.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use dps_capture::watch::{self, Control, Report};
 use dps_capture::{window, Picture, WindowInfo};
-use dps_core::Enemy;
+use dps_core::{Enemy, OperatorSetup};
 use dps_data::BuildChoice;
 use dps_vision::{Live, Squad};
 use serde::{Deserialize, Serialize};
@@ -94,6 +94,25 @@ pub fn live_new_battle(state: State<'_, LiveState>) {
             let _ = running.ask.send(Control::NewBattle);
         }
     }
+}
+
+/// Counts the damage against another enemy from here on. The squad is the
+/// one the watch began with, with its builds as they are for this enemy.
+#[tauri::command]
+pub fn live_enemy(app: State<'_, AppState>, state: State<'_, LiveState>, squad: Vec<Member>, enemy: Enemy) -> Result<(), String> {
+    let setups: Vec<OperatorSetup> = squad.iter().map(|member| setup(&app, member).map(|(setup, ..)| setup)).collect::<Result<_, _>>()?;
+    if let Some(running) = state.watch.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
+        let _ = running.ask.send(Control::Enemy(enemy, setups));
+    }
+    Ok(())
+}
+
+/// A member's profiles, its name, and whether it has Elite 2 art.
+fn setup(state: &AppState, member: &Member) -> Result<(OperatorSetup, String, bool), String> {
+    state.with_op(&member.id, |op| {
+        let setup = op.setup(&member.build).map_err(|e| format!("{}: {e}", op.name))?;
+        Ok((setup, op.name.clone(), op.phases.len() > 2))
+    })
 }
 
 /// What the page chooses about the panel over the game.
@@ -258,37 +277,53 @@ pub fn stop(app: &AppHandle) {
 /// The reader and the tracker for this squad. Members named twice count
 /// once: the tracker knows them by id.
 fn prepare(state: &AppState, squad: Vec<Member>, enemy: Enemy) -> Result<(Live, Vec<String>), String> {
+    /// Members whose pictures are read, and asked for, at the same time.
+    const AT_ONCE: usize = 4;
+
     let folder = state.dir.join("images");
-    let mut known = Squad::new();
-    let (mut setups, mut unseen, mut ids) = (Vec::new(), Vec::new(), HashSet::new());
-    // The pictures are normally on the device already: the squad list
-    // fetched them. One that isn't is asked for here, until the wiki fails
-    // to answer once: the start mustn't wait on it for every operator.
-    let mut wiki_answers = true;
-    let pictures_of = |id: &str| -> Vec<Picture> {
-        avatars::on_disk(&folder, id).iter().filter_map(|bytes| Picture::from_png(bytes).ok()).collect()
-    };
+    let (mut setups, mut members, mut ids) = (Vec::new(), Vec::new(), HashSet::new());
     for member in squad {
         if !ids.insert(member.id.clone()) {
             continue;
         }
-        let (setup, name, has_e2) = state.with_op(&member.id, |op| {
-            let setup = op.setup(&member.build).map_err(|e| format!("{}: {e}", op.name))?;
-            Ok((setup, op.name.clone(), op.phases.len() > 2))
-        })?;
+        let (setup, name, has_e2) = setup(state, &member)?;
         setups.push(setup);
-        // Both the base and the Elite 2 art: the card shows whichever the
-        // player has set.
-        // Asking costs nothing once an operator was looked up in full, and
-        // completes one whose Elite 2 art failed to arrive the first time.
-        if wiki_answers {
-            wiki_answers = avatars::look_up_once(&folder, &member.id, &name, has_e2).is_ok();
+        members.push((member.id, name, has_e2));
+    }
+
+    // The pictures are normally on the device already: the squad list
+    // fetched them. One that isn't is asked for here, until the wiki fails
+    // to answer once: the start mustn't wait on it for every operator.
+    // Asking costs nothing once an operator was looked up in full, and
+    // completes one whose Elite 2 art or skins failed to arrive before.
+    let wiki_answers = AtomicBool::new(true);
+    // All the operator's art: the card shows whichever the player has set.
+    let pictures_of = |(id, name, has_e2): &(String, String, bool)| -> Vec<Picture> {
+        if wiki_answers.load(Ordering::Relaxed) && avatars::look_up_once(&folder, id, name, *has_e2).is_err() {
+            wiki_answers.store(false, Ordering::Relaxed);
         }
-        let pictures = pictures_of(&member.id);
+        avatars::on_disk(&folder, id).iter().filter_map(|bytes| Picture::from_png(bytes).ok()).collect()
+    };
+    let next = AtomicUsize::new(0);
+    let pictures: Vec<Mutex<Vec<Picture>>> = members.iter().map(|_| Mutex::default()).collect();
+    thread::scope(|scope| {
+        for _ in 0..AT_ONCE.min(members.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(member) = members.get(i) else { break };
+                let found = pictures_of(member);
+                *pictures[i].lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = found;
+            });
+        }
+    });
+
+    let (mut known, mut unseen) = (Squad::new(), Vec::new());
+    for ((id, name, _), pictures) in members.into_iter().zip(pictures) {
+        let pictures = pictures.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
         if pictures.is_empty() {
             unseen.push(name);
         } else {
-            known.add(member.id, &pictures.iter().map(Picture::frame).collect::<Vec<_>>());
+            known.add(id, &pictures.iter().map(Picture::frame).collect::<Vec<_>>());
         }
     }
     if setups.is_empty() {

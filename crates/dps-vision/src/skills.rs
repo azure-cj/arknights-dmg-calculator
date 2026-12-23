@@ -184,6 +184,12 @@ impl Skills {
         self.stations.iter().filter_map(|s| Some((s.member?, (s.x as usize, s.y as usize))))
     }
 
+    /// A followed skill bar looks different from before, but not yet for long
+    /// enough to be sure: the next reading decides.
+    pub fn changing(&self) -> bool {
+        self.stations.iter().any(|s| s.member.is_some() && s.last_seen == self.reading && (s.skill.pending > 0 || s.skill.emptied > 0))
+    }
+
     /// How many of the followed members' bars showed on the last reading.
     pub fn in_sight(&self) -> usize {
         self.stations.iter().filter(|s| s.member.is_some() && s.last_seen == self.reading).count()

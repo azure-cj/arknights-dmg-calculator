@@ -62,13 +62,14 @@ fn exusiai_matches_known_numbers() {
     assert_eq!(talents[0].effects.aspd, 12.0);
     assert_eq!(talents[1].effects.atk_pct, 0.06);
 
-    // S3 M3: 110% ATK, 5 shots, attack interval 1.0 - 0.11 s, sped up by ASPD 112.
+    // S3 M3: 110% ATK, 5 shots, attack interval 1.0 - 0.22 s (the
+    // parameter says 0.11, but the game takes it twice), sped up by ASPD 112.
     let (skill, level) = ex.chosen_skill(&c).unwrap().unwrap();
     assert_eq!(skill.name, "Overloading Mode");
     assert_eq!(level.kind, SkillKind::Timed);
     assert!(level.is_exact());
     let dps = ex.setup(&c).unwrap().skill_dps(&Enemy::default());
-    let expected = 630.0 * 1.06 * 1.1 * 5.0 / (0.89 / 1.12);
+    let expected = 630.0 * 1.06 * 1.1 * 5.0 / (0.78 / 1.12);
     assert!((dps - expected).abs() < 1e-6, "S3 DPS {dps}, expected {expected}");
 
     // Without talents (E0 has none unlocked) the numbers are the plain stats.
@@ -127,4 +128,27 @@ fn healers_deal_no_damage() {
     let data = real_data();
     let lancet = data.search("Lancet-2")[0];
     assert!(!lancet.deals_damage);
+}
+
+#[test]
+#[ignore = "needs downloaded game data"]
+fn bosses_have_their_forms() {
+    let data = real_data();
+    let form = |boss: &str| -> Vec<(String, f64, f64)> {
+        let found = data.find_enemies(boss);
+        let boss = found.iter().find(|enemy| enemy.name == boss).unwrap_or_else(|| panic!("no {boss}"));
+        boss.forms.iter().map(|form| (form.name.clone(), form.def, form.res)).collect()
+    };
+    let forms = |rows: [(&str, f64, f64); 2]| rows.map(|(name, def, res)| (name.to_owned(), def, res));
+    assert_eq!(form("Patriot"), forms([("First form", 1500.0, 90.0), ("Second form", 500.0, 45.0)]));
+    assert_eq!(form("Talulah"), forms([("Above half HP", 700.0, 50.0), ("Below half HP", 1400.0, 90.0)]));
+    assert_eq!(form("'The Last Steam Knight'"), forms([("First form", 2000.0, 40.0), ("Second form", 500.0, 0.0)]));
+    // Every boss the forms are written down for still has the talents they
+    // name: a renamed one would leave it without forms.
+    let table: serde_json::Value = serde_json::from_str(include_str!("../src/fixes/forms.json")).unwrap();
+    for id in table.as_object().unwrap().keys() {
+        let enemy = data.enemies.iter().find(|enemy| &enemy.id == id).unwrap_or_else(|| panic!("no {id}"));
+        let found = data.find_enemies(&enemy.name);
+        assert!(found.iter().filter(|other| &other.id == id).all(|other| other.forms.len() == 2), "{id} {}", enemy.name);
+    }
 }

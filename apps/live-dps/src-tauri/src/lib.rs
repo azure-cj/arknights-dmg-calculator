@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use dps_core::Enemy;
-use dps_data::{BuildChoice, GameData, OperatorData};
+use dps_data::{BuildChoice, GameData, OperatorData, Stage, StageEnemy};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
@@ -113,6 +113,43 @@ fn search(state: State<'_, AppState>, query: String) -> Result<Vec<OpSummary>, S
     })
 }
 
+/// What the enemy search found.
+#[derive(Serialize)]
+struct Found {
+    stages: Vec<Stage>,
+    enemies: Vec<StageEnemy>,
+}
+
+/// Stages by code or name, and enemies by name.
+#[tauri::command]
+fn find_enemy(state: State<'_, AppState>, query: String) -> Result<Found, String> {
+    state.with_data(|data| {
+        Ok(Found {
+            stages: data.find_stages(&query).into_iter().take(SEARCH_LIMIT).cloned().collect(),
+            enemies: data.find_enemies(&query).into_iter().take(SEARCH_LIMIT).collect(),
+        })
+    })
+}
+
+/// The enemies of a stage, bosses first. Its file is downloaded the first
+/// time. `None` if the stage's file isn't published.
+#[tauri::command]
+async fn stage_enemies(app: AppHandle, id: String) -> Result<Option<Vec<StageEnemy>>, String> {
+    let worker = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = worker.state::<AppState>();
+        let stage = state.with_data(|data| {
+            data.stages.iter().find(|stage| stage.id == id).cloned().ok_or_else(|| format!("no stage with id {id}"))
+        })?;
+        let Some(file) = data::level(&state.dir, &stage.level)? else { return Ok(None) };
+        state.with_data(|data| {
+            data.stage_enemies(&stage, &file).map(Some).map_err(|e| format!("the stage's file couldn't be read: {e}"))
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// What can be chosen for an operator: elites, levels, skills, modules.
 /// Talents come with each [`Report`], since what's unlocked depends on the build.
 #[tauri::command]
@@ -185,11 +222,14 @@ pub fn run() {
             operator,
             default_build,
             compute,
+            find_enemy,
+            stage_enemies,
             avatar,
             live::live_windows,
             live::live_start,
             live::live_stop,
             live::live_new_battle,
+            live::live_enemy,
             live::live_panel
         ])
         .run(tauri::generate_context!())

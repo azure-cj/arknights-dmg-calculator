@@ -111,6 +111,7 @@ fn main() {
                 BattleEvent::Retreated { op } => format!("{op} left"),
                 BattleEvent::SkillStarted { op } => format!("{op} skill on"),
                 BattleEvent::SkillEnded { op } => format!("{op} skill off"),
+                BattleEvent::SkillLost { op } => format!("{op} skill out of sight"),
                 BattleEvent::SpeedChanged { speed } => format!("speed {speed}"),
                 BattleEvent::Paused => "clock stopped".into(),
                 BattleEvent::Resumed => "clock running".into(),

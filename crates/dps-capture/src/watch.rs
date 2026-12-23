@@ -7,7 +7,7 @@ use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dps_core::{BattleEvent, BattleSnapshot, Enemy};
+use dps_core::{BattleEvent, BattleSnapshot, Enemy, OperatorSetup};
 use dps_vision::{HudState, Live};
 use serde::Serialize;
 
@@ -25,7 +25,8 @@ pub const STILL: f64 = 0.2;
 /// on what can't be seen.
 pub const STALLED_AFTER: f64 = 2.0;
 
-/// The numbers go out this often, in seconds.
+/// The numbers go out this often, in seconds, and at once when something
+/// changes on screen.
 pub const UPDATE_EVERY: f64 = 0.2;
 
 /// A battle counts as off the screen once its buttons have been gone this
@@ -78,13 +79,14 @@ pub struct Update {
 }
 
 /// What can be asked of a watch while it runs.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Control {
     /// Start the numbers over. In a battle, who is on the field stays
     /// known; between battles everything starts afresh.
     NewBattle,
-    /// Count the damage against another enemy from here on.
-    Enemy(Enemy),
+    /// Count the damage against another enemy from here on, with the squad's
+    /// profiles for it.
+    Enemy(Enemy, Vec<OperatorSetup>),
 }
 
 /// What a watch reports while it runs.
@@ -164,7 +166,7 @@ impl<S: Source> Watch<S> {
     pub fn control(&mut self, control: Control) {
         match control {
             Control::NewBattle => self.live.count_afresh(),
-            Control::Enemy(enemy) => self.live.set_enemy(enemy),
+            Control::Enemy(enemy, setups) => self.live.set_enemy(enemy, &setups),
         }
     }
 
@@ -227,10 +229,12 @@ pub fn run<S: Source>(
             watch.control(control);
         }
         let now = began.elapsed().as_secs_f64();
-        for event in watch.turn(now)? {
+        let events = watch.turn(now)?;
+        let news = !events.is_empty();
+        for event in events {
             report(Report::Event { seconds: now, event });
         }
-        if updated.is_none_or(|t| now - t >= UPDATE_EVERY) {
+        if news || updated.is_none_or(|t| now - t >= UPDATE_EVERY) {
             updated = Some(now);
             report(Report::Update(watch.update(now)));
         }
@@ -397,7 +401,7 @@ mod tests {
         let source = Script { turns: vec![Step::Show(grey(90))].into(), shown: None, size: (W, H) };
         let stop = AtomicBool::new(false);
         let (ask, controls) = std::sync::mpsc::channel();
-        ask.send(Control::Enemy(Enemy { def: 123.0, res: 0.0 })).unwrap();
+        ask.send(Control::Enemy(Enemy { def: 123.0, res: 0.0 }, Vec::new())).unwrap();
         let mut updates = Vec::new();
         let began = Instant::now();
         let done = run(source, live, &stop, &controls, |report| {
@@ -469,7 +473,7 @@ mod tests {
         let a = &update.battle.operators[0];
         // The skill showed for 2.8 seconds; each end took a reading to be sure of.
         assert!((a.time_skill - 2.4).abs() < 0.25, "{a:?}");
-        let expected = 100.0 * (a.time_deployed - a.time_skill) + 300.0 * a.time_skill;
+        let expected = 300.0 * a.time_skill;
         assert!((a.total_damage - expected).abs() < 1e-6, "{a:?}");
         assert!(a.total_damage > 0.0);
         assert_eq!(w.live().refused(), 0);

@@ -19,6 +19,11 @@ use crate::squad::Squad;
 /// many frames come in.
 pub const OPERATOR_STEP: f64 = 0.09;
 
+/// The same while a skill seems to have started or ended: looking again
+/// sooner shows it sooner. Once after each reading at the usual pace, and
+/// not at once: a spark or a flicker is gone by then.
+pub const QUICK_STEP: f64 = 0.06;
+
 /// The most time one frame can add to the battle, in seconds. After a longer
 /// break (the capture stalled, the window was hidden) what happened in
 /// between isn't known, so it isn't counted.
@@ -51,6 +56,8 @@ pub struct Live {
     last_frame: Option<f64>,
     /// When the operators were last read.
     last_operators: Option<f64>,
+    /// That reading came sooner than usual.
+    quick: bool,
     /// Since when no battle has been on screen, once one was.
     away_since: Option<f64>,
     /// This battle has shown on screen.
@@ -78,6 +85,7 @@ impl Live {
             battle,
             last_frame: None,
             last_operators: None,
+            quick: false,
             away_since: None,
             begun: false,
             returning: None,
@@ -96,8 +104,11 @@ impl Live {
             self.away_since.get_or_insert(last);
         }
         self.last_frame = Some(seconds);
-        let operators = self.last_operators.is_none_or(|t| !(0.0..OPERATOR_STEP).contains(&(seconds - t)));
+        let wait = if self.reader.skill_changing() && !self.quick { QUICK_STEP } else { OPERATOR_STEP };
+        let since = self.last_operators.map(|t| seconds - t);
+        let operators = since.is_none_or(|gone| !(0.0..wait).contains(&gone));
         if operators {
+            self.quick = since.is_some_and(|gone| (0.0..OPERATOR_STEP).contains(&gone));
             self.last_operators = Some(seconds);
         }
         let mut events = self.reader.read_with(frame, operators);
@@ -185,8 +196,15 @@ impl Live {
     }
 
     /// Counts the damage against another enemy from here on, in this battle
-    /// and the ones after it.
-    pub fn set_enemy(&mut self, enemy: Enemy) {
+    /// and the ones after it. `setups` are the squad's profiles for it: how
+    /// many enemies an attack is counted on is part of those.
+    pub fn set_enemy(&mut self, enemy: Enemy, setups: &[OperatorSetup]) {
+        for own in &mut self.setups {
+            if let Some(setup) = setups.iter().find(|setup| setup.id == own.id) {
+                *own = setup.clone();
+            }
+        }
+        self.battle.set_setups(setups);
         self.enemy = enemy;
         if self.battle.apply(BattleEvent::EnemyChanged { enemy }).is_err() {
             self.refused += 1;
@@ -230,7 +248,7 @@ mod tests {
     use super::*;
     use crate::testing::{avatar, battle_screen, squad, Bars, Hud, Spec};
 
-    /// Member "a" deals 100 a second, 300 with its skill on; "b" is never
+    /// Member "a" deals 300 a second with its skill on; "b" is never
     /// placed.
     fn setups() -> Vec<OperatorSetup> {
         let hits = |atk: f64| AttackProfile { base_atk: atk, ..AttackProfile::default() };
@@ -325,7 +343,7 @@ mod tests {
         // took a frame to be sure of.
         assert!((a.time_skill - 2.4).abs() < 0.15, "{a:?}");
         assert!(a.time_deployed > a.time_skill + 1.0, "{a:?}");
-        let expected = 100.0 * (a.time_deployed - a.time_skill) + 300.0 * a.time_skill;
+        let expected = 300.0 * a.time_skill;
         assert!((a.total_damage - expected).abs() < 1e-6, "{a:?}");
         assert_eq!(snapshot.operators[1].total_damage, 0.0);
     }
@@ -366,8 +384,8 @@ mod tests {
         player.show(Hud::Selecting, &all, &[], 0.3);
         player.show(Hud::Running, &placed, &[OWN], 2.0);
         let a = &player.live.snapshot().operators[0];
-        assert!(a.deployed && a.total_damage > 0.0, "{a:?}");
-        a.total_damage
+        assert!(a.deployed && a.time_deployed > 0.0, "{a:?}");
+        a.time_deployed
     }
 
     /// Where "a" stands in these tests, its skill charging.
@@ -386,7 +404,7 @@ mod tests {
         let a = &player.live.snapshot().operators[0];
         assert!(a.deployed, "{a:?}");
         // What was counted is kept, and the three seconds back are added.
-        assert!((a.total_damage - before - 300.0).abs() < 45.0, "{before} -> {a:?}");
+        assert!((a.time_deployed - before - 3.0).abs() < 0.45, "{before} -> {a:?}");
         assert_eq!(player.live.refused(), 0);
     }
 
@@ -488,7 +506,7 @@ mod tests {
         player.show(Hud::Running, &b_placed, &[OWN], 3.0);
         assert_eq!(player.live.battles(), 2);
         let snapshot = player.live.snapshot();
-        assert_eq!(snapshot.operators[0].total_damage, 0.0, "{snapshot:?}");
+        assert_eq!(snapshot.operators[0].time_deployed, 0.0, "{snapshot:?}");
     }
 
     #[test]
@@ -533,7 +551,7 @@ mod tests {
         player.show(Hud::Away, &[], &[], 4.0);
         player.show(Hud::Running, &cooling, &[], NEW_BATTLE_AFTER);
         assert_eq!(player.live.battles(), 1);
-        assert!(player.live.snapshot().operators[0].total_damage >= before);
+        assert!(player.live.snapshot().operators[0].time_deployed >= before);
     }
 
     #[test]
@@ -571,20 +589,20 @@ mod tests {
         let [a, b, s] = player.avatars.clone();
         let all = [Spec::Card(&s, 3), Spec::Card(&b, 2), Spec::Card(&a, 1)];
         let placed = [Spec::Card(&s, 3), Spec::Card(&b, 2)];
-        let own = [(800, 520, false, 0.0)];
+        let own = [(800, 520, true, 0.9)];
         player.show(Hud::Running, &all, &[], 0.8);
         player.show(Hud::Selecting, &all, &[], 0.3);
         player.show(Hud::Running, &placed, &own, 1.0);
         let before = player.live.snapshot().operators[0].clone();
-        assert!((before.live_dps - 100.0).abs() < 1e-9, "{before:?}");
+        assert!((before.live_dps - 300.0).abs() < 1e-9, "{before:?}");
 
-        // 100 a hit against 40 DEF leaves 60.
-        player.live.set_enemy(Enemy { def: 40.0, res: 0.0 });
+        // 300 a hit against 40 DEF leaves 260.
+        player.live.set_enemy(Enemy { def: 40.0, res: 0.0 }, &[]);
         player.show(Hud::Running, &placed, &own, 1.0);
         let after = player.live.snapshot().operators[0].clone();
-        assert!((after.live_dps - 60.0).abs() < 1e-9, "{after:?}");
+        assert!((after.live_dps - 260.0).abs() < 1e-9, "{after:?}");
         let gained = after.total_damage - before.total_damage;
-        assert!((gained - 60.0 * (after.time_deployed - before.time_deployed)).abs() < 1e-6, "{gained}");
+        assert!((gained - 260.0 * (after.time_deployed - before.time_deployed)).abs() < 1e-6, "{gained}");
         assert_eq!(player.live.refused(), 0);
 
         player.live.start_over();

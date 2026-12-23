@@ -138,7 +138,8 @@ impl Reader {
             let skills = self.skills.update(&bars, &changes, self.deploys.in_bar(), scale);
             let op = |m: usize| self.squad.id(m).to_string();
             events.extend(changes.iter().map(|change| change.event(&self.squad)));
-            events.extend(moved.iter().chain(&skills).map(|&skill| match skill {
+            events.extend(moved.iter().map(|&(SkillChange::Started(m) | SkillChange::Ended(m))| BattleEvent::SkillLost { op: op(m) }));
+            events.extend(skills.iter().map(|&skill| match skill {
                 SkillChange::Started(m) => BattleEvent::SkillStarted { op: op(m) },
                 SkillChange::Ended(m) => BattleEvent::SkillEnded { op: op(m) },
             }));
@@ -174,6 +175,12 @@ impl Reader {
     /// are being followed, each with where its bars are in the frame.
     pub fn followed(&self) -> impl Iterator<Item = (usize, (usize, usize))> + '_ {
         self.skills.followed()
+    }
+
+    /// A skill seems to have started or ended, and the next reading of the
+    /// operators decides.
+    pub fn skill_changing(&self) -> bool {
+        self.skills.changing()
     }
 
     /// How many of the followed members' bars showed when the operators
@@ -430,6 +437,7 @@ mod tests {
                 BattleEvent::Retreated { op } => Some(format!("retreated {op}")),
                 BattleEvent::SkillStarted { op } => Some(format!("skill on {op}")),
                 BattleEvent::SkillEnded { op } => Some(format!("skill off {op}")),
+                BattleEvent::SkillLost { op } => Some(format!("skill lost {op}")),
                 _ => None,
             })
             .collect();
