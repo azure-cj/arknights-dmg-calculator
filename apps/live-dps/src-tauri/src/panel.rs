@@ -2,6 +2,7 @@
 //! the panel is a page of its own: `ui/overlay.js`.)
 
 use dps_capture::{Screen, Update};
+use dps_core::OperatorSnapshot;
 use serde::Serialize;
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -17,6 +18,27 @@ pub struct Panel {
     pub team: String,
     pub rows: Vec<Row>,
     pub note: String,
+    /// The form the boss is counted in, if it has several: a tap on it
+    /// switches to the next.
+    pub form: String,
+    /// How big it's drawn: 1 is medium.
+    pub scale: f64,
+}
+
+/// What the player chose about the panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    pub show: bool,
+    pub right: bool,
+    pub scale: f64,
+    /// Only operators whose skill is on.
+    pub only_skills: bool,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self { show: true, right: false, scale: 1.0, only_skills: false }
+    }
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -28,14 +50,23 @@ pub struct Row {
     pub off: bool,
 }
 
-pub fn panel(update: &Update, wanted: bool, right: bool) -> Panel {
+/// `form` is the name of the boss's form, empty without one. `room` is how
+/// many lines fit between the game's corner buttons and its deploy bar.
+pub fn panel(update: &Update, look: Look, form: &str, room: usize) -> Panel {
     let battle = &update.battle;
     let running = update.screen == Screen::Battle;
     let in_battle = running || update.screen == Screen::Paused;
-    let rows: Vec<Row> = battle
-        .operators
-        .iter()
-        .filter(|o| o.deployed || o.time_deployed > 0.0)
+    let seen: Vec<&OperatorSnapshot> = battle.operators.iter().filter(|o| o.deployed || o.time_deployed > 0.0).collect();
+    let wanted: Vec<&OperatorSnapshot> = seen.iter().copied().filter(|o| o.skill_active || !look.only_skills).collect();
+    let no_battle = match update.screen {
+        Screen::Looking => Some("Waiting for the stage to start"),
+        Screen::Away => Some("No battle on screen"),
+        _ => None,
+    };
+    // What's said between battles takes a line as well.
+    let (kept, left_out) = fitting(&wanted, room.saturating_sub(usize::from(no_battle.is_some())));
+    let rows: Vec<Row> = kept
+        .into_iter()
         .map(|o| Row {
             name: o.name.clone(),
             // Only a skill that's on counts.
@@ -50,26 +81,50 @@ pub fn panel(update: &Update, wanted: bool, right: bool) -> Panel {
         Screen::Paused => format!("Paused  {}", clock(battle.game_time)),
         _ => "Live DPS".into(),
     };
-    let note = match update.screen {
-        Screen::Looking => "Waiting for the stage to start",
-        Screen::Away => "No battle on screen",
-        _ if rows.is_empty() => "Place an operator",
-        _ => "",
+    let note = match no_battle {
+        Some(why) if left_out > 0 => format!("{why} · +{left_out}"),
+        Some(why) => why.into(),
+        _ if seen.is_empty() => "Place an operator".into(),
+        _ if rows.is_empty() => "No skill is on".into(),
+        _ if left_out > 0 => format!("+{left_out} more in the app"),
+        _ => String::new(),
     };
     Panel {
-        visible: wanted && update.screen != Screen::Hidden && update.width > update.height,
-        right,
+        visible: look.show && update.screen != Screen::Hidden && update.width > update.height,
+        right: look.right,
         state,
         team: if in_battle {
             format!("{} /s", grouped(battle.team_live_dps))
-        } else if rows.is_empty() {
+        } else if seen.is_empty() {
             String::new()
         } else {
             short(battle.team_total_damage)
         },
         rows,
-        note: note.into(),
+        note,
+        form: form.into(),
+        scale: look.scale,
     }
+}
+
+/// The operators that fit in `room` lines, in squad order, and how many
+/// don't. When they don't all fit, whoever has a skill on comes first, then
+/// whoever is on the field, then whoever did the most; and one line goes to
+/// saying how many are left out.
+fn fitting<'a>(operators: &[&'a OperatorSnapshot], room: usize) -> (Vec<&'a OperatorSnapshot>, usize) {
+    if operators.len() <= room {
+        return (operators.to_vec(), 0);
+    }
+    let mut order: Vec<usize> = (0..operators.len()).collect();
+    order.sort_by(|&a, &b| {
+        let rank = |i: usize| (operators[i].skill_active, operators[i].deployed);
+        rank(b).cmp(&rank(a)).then(operators[b].total_damage.total_cmp(&operators[a].total_damage))
+    });
+    order.truncate(room.saturating_sub(1).max(1));
+    order.sort_unstable();
+    let kept: Vec<_> = order.into_iter().map(|i| operators[i]).collect();
+    let left_out = operators.len() - kept.len();
+    (kept, left_out)
 }
 
 fn clock(seconds: f64) -> String {
@@ -136,7 +191,7 @@ mod tests {
 
     #[test]
     fn a_battle_shows_its_clock_and_whoever_was_placed() {
-        let p = panel(&update(Screen::Battle), true, false);
+        let p = panel(&update(Screen::Battle), Look::default(), "", 12);
         assert!(p.visible && !p.right);
         assert_eq!((p.state.as_str(), p.team.as_str(), p.note.as_str()), ("2×  1:06", "3,000 /s", ""));
         let row = |name: &str, dps: &str, sum: &str, skill, off| Row { name: name.into(), dps: dps.into(), sum: sum.into(), skill, off };
@@ -145,7 +200,7 @@ mod tests {
 
     #[test]
     fn after_the_battle_the_total_stays() {
-        let p = panel(&update(Screen::Away), true, true);
+        let p = panel(&update(Screen::Away), Look { right: true, ..Look::default() }, "", 12);
         assert!(p.visible && p.right);
         assert_eq!((p.state.as_str(), p.team.as_str(), p.note.as_str()), ("Live DPS", "198.0k", "No battle on screen"));
     }
@@ -154,9 +209,54 @@ mod tests {
     fn it_shows_over_a_wide_picture_only() {
         let mut upright = update(Screen::Away);
         (upright.width, upright.height) = (864, 1920);
-        assert!(!panel(&upright, true, false).visible);
-        assert!(!panel(&update(Screen::Hidden), true, false).visible);
-        assert!(!panel(&update(Screen::Battle), false, false).visible);
+        assert!(!panel(&upright, Look::default(), "", 12).visible);
+        assert!(!panel(&update(Screen::Hidden), Look::default(), "", 12).visible);
+        assert!(!panel(&update(Screen::Battle), Look { show: false, ..Look::default() }, "", 12).visible);
+    }
+
+    #[test]
+    fn it_can_show_only_the_skills_that_are_on() {
+        let only = Look { only_skills: true, scale: 1.25, ..Look::default() };
+        let p = panel(&update(Screen::Battle), only, "Second form", 12);
+        assert_eq!(p.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Amiya"]);
+        assert_eq!((p.form.as_str(), p.scale, p.note.as_str()), ("Second form", 1.25, ""));
+        let mut quiet = update(Screen::Battle);
+        quiet.battle.operators[0].skill_active = false;
+        let p = panel(&quiet, only, "", 12);
+        assert_eq!((p.rows.len(), p.note.as_str()), (0, "No skill is on"));
+    }
+
+    #[test]
+    fn a_big_squad_keeps_clear_of_the_deploy_bar() {
+        let mut full = update(Screen::Battle);
+        let one = full.battle.operators[0].clone();
+        full.battle.operators = (0..12)
+            .map(|i| dps_core::OperatorSnapshot {
+                id: i.to_string(),
+                name: format!("op {i}"),
+                skill_active: i == 11,
+                deployed: i != 0,
+                total_damage: if i == 0 { 9999.0 } else { i as f64 },
+                ..one.clone()
+            })
+            .collect();
+        let names = |room| {
+            let p = panel(&full, Look::default(), "", room);
+            assert!(p.rows.len() + usize::from(!p.note.is_empty()) <= room.max(2));
+            (p.rows.into_iter().map(|r| r.name).collect::<Vec<_>>(), p.note)
+        };
+        assert_eq!(names(12).0.len(), 12);
+        // The skill that's on stays, then whoever is on the field with the
+        // most damage; the one who left goes first. Squad order is kept.
+        assert_eq!(names(4), (["op 9", "op 10", "op 11"].map(String::from).to_vec(), "+9 more in the app".into()));
+        assert_eq!(names(0).0, ["op 11"]);
+
+        // Between battles the note takes a line of its own.
+        full.screen = Screen::Away;
+        let p = panel(&full, Look::default(), "", 12);
+        assert_eq!((p.rows.len(), p.note.as_str()), (10, "No battle on screen · +2"));
+        let p = panel(&full, Look::default(), "", 13);
+        assert_eq!((p.rows.len(), p.note.as_str()), (12, "No battle on screen"));
     }
 
     #[test]

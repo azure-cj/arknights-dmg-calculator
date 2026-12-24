@@ -7,7 +7,7 @@
   <sub>Android 7 or newer, 64-bit · @SIZE@ · no GitHub account needed</sub>
 </p>
 
-Live DPS reads your screen while you play Arknights, sees who is on the field and whose skill is on, and shows their estimated skill damage in a small panel over the game. Your taps go through the panel. The pictures are read on your phone and never sent anywhere.
+Live DPS reads your screen while you play Arknights, sees who is on the field and whose skill is on, and shows their estimated skill damage in a small panel over the game. The pictures are read on your phone and never sent anywhere.
 
 <p align="center">
   <img src="https://github.com/@REPO@/blob/@SHA@/.github/release/screens.png?raw=true" alt="The app's two main screens: your squad, and the live numbers during a battle" width="520">
@@ -24,10 +24,12 @@ Live DPS reads your screen while you play Arknights, sees who is on the field an
 
 ## Use it in a stage
 
-1. Add the operators you're bringing, and set their builds.
-2. Pick the stage, then its boss or the enemy you want damage worked out against. If the boss changes form, tap the new form in the app.
+1. Pick the stage, then its boss or the enemy you want damage worked out against.
+2. Add the operators you're bringing. They start fully upgraded: tap one to set your own build.
 3. Tap **Start live**. The first time, allow "Display over other apps" and notifications. Android asks about screen sharing every time.
 4. Open Arknights and start the stage. The panel appears at the left edge.
+
+**On the panel:** drag its top bar to move it, and tap the bar to fold it. If the boss changes form, tap **Switch**; a new try starts in the first form again. Taps anywhere else go through to the game. You can change its size in the app.
 
 <details>
 <summary><b>Something not working?</b></summary>
@@ -37,7 +39,7 @@ Live DPS reads your screen while you play Arknights, sees who is on the field an
 - **It stopped when the phone locked:** newer Android versions end screen sharing then. Tap **Start live** again.
 - **An operator shows "–":** only skills are counted, so the number appears when the skill turns on.
 - **It asks for the game data again after an update:** the new version needs newer data. Download it once more.
-- **A skill isn't counted:** the panel may be covering that operator's health bar. Move it to the other side in the app.
+- **A skill isn't counted:** the panel may be covering that operator's health bar. Drag it out of the way, or tap its top bar to fold it.
 
 </details>
 

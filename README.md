@@ -103,12 +103,21 @@ damage as the battle goes.
    [scrcpy](https://github.com/Genymobile/scrcpy) showing your phone. Keep
    the whole window on screen and not minimised. It can be behind other
    windows.
-2. In the app, add the operators you bring and set their builds, then press
-   **Start live** and pick the game's window.
+2. In the app, pick your stage and enemy, add the operators you bring and
+   set their builds, then press **Start live** and pick the game's window.
 3. Start a stage. The app's window shows every operator's damage per second,
    total damage and whether their skill is on. A small panel with the same
    numbers floats over the game, at its left or right edge. Clicks go
    through it to the game, and it hides while you use another program.
+   **Panel over the game** in the app sets its side, its size, how far down
+   it sits, and whether it lists everyone or only skills that are on.
+
+The panel never reaches the deploy bar. When not every operator fits, it
+keeps those whose skill is on, then those on the field, then those who did
+the most damage. The home screen keeps the last battle's results.
+
+If the boss changes form, switch it in the app: the reader can't see that by
+itself. A new battle, or another try, starts in the first form again.
 
 A new battle is noticed by itself. After ten seconds without a battle on
 screen, the next one counts as new, unless the operators that were on the
@@ -139,13 +148,19 @@ it without the game, play a recording in a window, for example
 
 ## Live mode on Android
 
-1. Set up your squad in the app and press **Start live**.
-2. The first time, Android opens the "Display over other apps" setting: allow
+1. Pick your stage and enemy, add your squad and press **Start live**. The
+   first time, the app says what Android is about to ask for.
+2. Android opens the "Display over other apps" setting: allow
    it for Live DPS (it's for the panel). Then allow screen sharing. Android
    asks that every time. The pictures are read on the phone and thrown away;
    nothing is sent anywhere.
-3. Open the game and start a stage. The panel shows over the game only, and
-   touches go through it.
+3. Open the game and start a stage. The panel shows over the game only.
+
+Drag the panel by its top bar to move it, and tap that bar to fold it down to
+one line or open it again. When the boss changes form, tap **Switch** at the
+bottom of the panel. Touches anywhere else on it go through to the game. It
+stays above the deploy bar and below the buttons in the top corners, and
+remembers where you left it.
 
 To stop, go back to the app and press **Stop**, or end the screen sharing
 from the status bar. Locking the phone can end it too: newer Android versions
@@ -450,7 +465,8 @@ cargo run --release -p dps-vision --example operators -- <video> <fps> <start> <
   versions require this.
 - The overlay is a `TYPE_APPLICATION_OVERLAY` view, which needs the "Display
   over other apps" permission. Touches go through it; from Android 12 on that
-  needs it to be at least 20% see-through. It sits at the left or right edge.
+  needs it to be at least 20% see-through. Its top bar and the boss's form
+  are the exceptions: an empty window over each takes the touches there.
 - The system scales the pictures so their shorter side is 864 pixels, on any
   phone. They go to Rust through JNI, 30 a second at most.
 - The capture sees the panel too. It keeps clear of the places the reader
@@ -484,14 +500,15 @@ in-game overlay isn't possible there.
   can put a talent in the wrong group.
 - Team buffs from other operators aren't applied yet.
 - Live mode on Android has only had a first try on a phone. If a health bar is
-  under the panel, that operator's skill can't be read: move the panel to the
-  other side.
+  under the panel, that operator's skill can't be read: drag the panel
+  somewhere else, or fold it.
 - On PC, live mode reads the inside of one window. The game has to fill it (black
   bars around the game are fine, an emulator's own toolbars are not), all
   of it has to be on screen, and it can't be minimised. A game drawn less
   than about 650 pixels tall loses skill reading.
-- The panel over the game can sit at its left or right edge only, and it
-  shows while the game's program or the app is the one in use.
+- On PC the panel over the game sits at the game's left or right edge only,
+  and the boss's form is switched in the app. It shows while the game's
+  program or the app is the one in use.
 - Resizing the game's window in a battle is followed as long as the game
   keeps its shape. If its shape changes (say 16:9 to 4:3), the skills of
   operators already on the field aren't followed until they're placed again.

@@ -44,7 +44,7 @@ class ScreenPlugin(private val activity: Activity) : Plugin(activity) {
             try {
                 startActivityForResult(invoke, settings, "overlayAnswered")
             } catch (e: Exception) {
-                invoke.reject("this phone doesn't offer the \"Display over other apps\" setting: turn the panel off and start again")
+                invoke.reject("this phone doesn't offer the \"Display over other apps\" setting: turn off \"Panel over the game\" and start again")
             }
             return
         }
@@ -57,7 +57,7 @@ class ScreenPlugin(private val activity: Activity) : Plugin(activity) {
         if (Settings.canDrawOverlays(activity)) {
             askForNotifications(invoke)
         } else {
-            invoke.reject("the panel needs \"Display over other apps\". Allow it, or turn the panel off, and start again")
+            invoke.reject("the panel needs \"Display over other apps\". Allow it, or turn off \"Panel over the game\", and start again")
         }
     }
 

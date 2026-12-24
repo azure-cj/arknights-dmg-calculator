@@ -41,17 +41,20 @@ header { display: flex; align-items: baseline; gap: 8px; }
 #state.on { background: rgba(76, 195, 255, 0.22); color: #9fdcff; }
 #state.wait { background: rgba(255, 181, 71, 0.2); color: #ffc872; }
 #clock { color: #aeb6c2; }
-#team { margin-left: auto; font-size: 14px; font-weight: 600; }
+#team { margin-left: auto; font-size: 15px; font-weight: 600; }
 #team::after { content: " /s"; font-size: 11px; font-weight: 400; color: #aeb6c2; }
 #team:empty::after { content: ""; }
 
 ul { list-style: none; margin: 5px 0 0; padding: 4px 0 0; border-top: 1px solid rgba(255, 255, 255, 0.12); }
 ul:empty { display: none; }
-li { display: flex; align-items: baseline; gap: 6px; height: 19px; }
+li { position: relative; display: flex; align-items: baseline; gap: 6px; height: 19px; }
 li .name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 li .dps { width: 52px; text-align: right; font-weight: 600; }
 li .sum { width: 48px; text-align: right; color: #aeb6c2; }
-li.skill .dps { color: #7fd4ff; }
+li .dps { color: #8b94a3; }
+/* A mark as well as a colour, for whoever can't tell it apart. */
+li.skill .dps { color: #ffb547; }
+li.skill::before { content: ""; position: absolute; left: -9px; top: 3px; bottom: 5px; width: 3px; border-radius: 0 2px 2px 0; background: #ffb547; }
 li.off .name, li.off .dps { color: #8b94a3; }
 
 #note { margin: 5px 0 0; color: #aeb6c2; }

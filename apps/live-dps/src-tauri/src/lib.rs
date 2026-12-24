@@ -28,7 +28,7 @@ use tauri::{AppHandle, Manager, State};
 
 use report::{OpDetail, OpSummary, Report};
 
-/// Most search results sent to the page at once.
+/// Most stages, and most enemies, sent to the page at once.
 const SEARCH_LIMIT: usize = 40;
 
 struct AppState {
@@ -102,14 +102,17 @@ async fn download_data(app: AppHandle) -> Result<Status, String> {
     .map_err(|e| e.to_string())?
 }
 
-/// Operators whose name contains `query`.
+/// Operators whose name contains `query`, of the class `class` if one is
+/// given: the rarest first, then by name. An empty query finds them all.
 #[tauri::command]
-fn search(state: State<'_, AppState>, query: String) -> Result<Vec<OpSummary>, String> {
+fn search(state: State<'_, AppState>, query: String, class: Option<String>) -> Result<Vec<OpSummary>, String> {
     state.with_data(|data| {
-        if query.trim().is_empty() {
-            return Ok(Vec::new());
+        let mut found: Vec<OpSummary> = data.search(&query).into_iter().map(OpSummary::from).collect();
+        if let Some(class) = class {
+            found.retain(|op| op.class == class);
         }
-        Ok(data.search(&query).into_iter().take(SEARCH_LIMIT).map(OpSummary::from).collect())
+        found.sort_by(|a, b| b.rarity.cmp(&a.rarity).then_with(|| a.name.cmp(&b.name)));
+        Ok(found)
     })
 }
 

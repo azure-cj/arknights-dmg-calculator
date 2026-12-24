@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use dps_capture::Place;
-use tauri::{AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
 
 use crate::live::Side;
 
@@ -22,15 +22,34 @@ pub const LABEL: &str = "overlay";
 const WIDTH: f64 = 216.0;
 const HEIGHT: f64 = 400.0;
 
-/// How far in from the game's edge the panel sits, in screen pixels, and
-/// how far down, as a part of the game's height: below the buttons in the
-/// top corners.
+/// How far in from the game's edge the panel sits, in screen pixels.
 const IN: i32 = 10;
-const DOWN: f64 = 0.16;
+
+/// The highest and lowest the panel's top can be, as parts of the game's
+/// height: below the buttons in the corners, and with room left above the
+/// deploy bar.
+const HIGHEST: f64 = 0.12;
+const LOWEST: f64 = 0.6;
+
+/// Where the panel goes and how big it is.
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    pub side: Side,
+    /// 1 is the usual size. The page draws itself bigger or smaller to match.
+    pub scale: f64,
+    /// How far down the game its top is, as a part of the game's height.
+    pub down: f64,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self { side: Side::Left, scale: 1.0, down: 0.16 }
+    }
+}
 
 #[derive(Default)]
 pub struct OverlayState {
-    side: Mutex<Side>,
+    look: Mutex<Look>,
     /// How wide the window is in screen pixels.
     width: Mutex<i32>,
     /// Where the window was last put.
@@ -43,18 +62,18 @@ pub struct OverlayState {
     wanted: AtomicBool,
 }
 
-/// Shows the panel at `side` of the game, or takes it away. It appears once
-/// the watch says where the game is. Must not be called from the main
+/// Shows the panel over the game as `look` says, or takes it away. It appears
+/// once the watch says where the game is. Must not be called from the main
 /// thread: making a window there hangs on Windows.
-pub fn set(app: &AppHandle, show: bool, side: Side) -> tauri::Result<()> {
+pub fn set(app: &AppHandle, show: bool, look: Look) -> tauri::Result<()> {
     let state = app.state::<OverlayState>();
     let _one_at_a_time = state.changing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Ok(mut now) = state.side.lock() {
-        *now = side;
+    if let Ok(mut now) = state.look.lock() {
+        *now = look;
     }
     forget(app);
     if show {
-        open(app)
+        open(app, look.scale)
     } else {
         close(app);
         gone(app);
@@ -62,15 +81,17 @@ pub fn set(app: &AppHandle, show: bool, side: Side) -> tauri::Result<()> {
     }
 }
 
-fn open(app: &AppHandle) -> tauri::Result<()> {
+fn open(app: &AppHandle, scale: f64) -> tauri::Result<()> {
     let state = app.state::<OverlayState>();
     state.wanted.store(true, Ordering::SeqCst);
-    if app.get_webview_window(LABEL).is_some() {
-        return Ok(());
+    let (wide, tall) = (WIDTH * scale, HEIGHT * scale);
+    if let Some(window) = app.get_webview_window(LABEL) {
+        // Its new width comes back through `resized`.
+        return window.set_size(LogicalSize::new(wide, tall));
     }
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("overlay.html".into()))
         .title("Live DPS panel")
-        .inner_size(WIDTH, HEIGHT)
+        .inner_size(wide, tall)
         .transparent(true)
         .decorations(false)
         // A shadow would draw an outline around the see-through window.
@@ -87,7 +108,7 @@ fn open(app: &AppHandle) -> tauri::Result<()> {
     window.set_ignore_cursor_events(true)?;
     // Measured here and not while following: asking a window anything waits
     // for the main thread, which may itself be waiting for the watch to end.
-    let width = window.outer_size().map(|size| size.width as i32).unwrap_or(WIDTH as i32);
+    let width = window.outer_size().map(|size| size.width as i32).unwrap_or(wide as i32);
     if let Ok(mut known) = state.width.lock() {
         *known = width;
     }
@@ -136,9 +157,9 @@ pub fn follow(app: &AppHandle, game: Option<&Place>) {
         return;
     };
     let state = app.state::<OverlayState>();
-    let side = state.side.lock().map(|side| *side).unwrap_or_default();
+    let look = state.look.lock().map(|look| *look).unwrap_or_default();
     let width = state.width.lock().map(|width| *width).unwrap_or(WIDTH as i32);
-    let at = position(game, side, width);
+    let at = position(game, look, width);
     let Ok(mut placed) = state.placed.lock() else { return };
     if *placed != Some(at) && window.set_position(PhysicalPosition::new(at.0, at.1)).is_ok() {
         *placed = Some(at);
@@ -146,13 +167,14 @@ pub fn follow(app: &AppHandle, game: Option<&Place>) {
 }
 
 /// Where a panel `width` screen pixels wide goes over the game.
-fn position(game: &Place, side: Side, width: i32) -> (i32, i32) {
-    let x = match side {
+fn position(game: &Place, look: Look, width: i32) -> (i32, i32) {
+    let x = match look.side {
         Side::Left => game.x + IN,
         // Not past the game's left edge, however narrow the game is.
         Side::Right => (game.x + game.width as i32 - IN - width).max(game.x),
     };
-    (x, game.y + (game.height as f64 * DOWN).round() as i32)
+    let down = if look.down.is_finite() { look.down.clamp(HIGHEST, LOWEST) } else { Look::default().down };
+    (x, game.y + (game.height as f64 * down).round() as i32)
 }
 
 /// The next update puts the panel in place again.
@@ -168,26 +190,36 @@ mod tests {
 
     const GAME: Place = Place { x: 100, y: 50, width: 1280, height: 720, front: true };
 
+    fn at(side: Side) -> Look {
+        Look { side, ..Look::default() }
+    }
+
     #[test]
     fn the_panel_sits_inside_the_games_left_edge_below_the_corner_buttons() {
-        assert_eq!(position(&GAME, Side::Left, 216), (110, 165));
+        assert_eq!(position(&GAME, at(Side::Left), 216), (110, 165));
     }
 
     #[test]
     fn on_the_right_it_ends_inside_the_right_edge() {
-        let (x, y) = position(&GAME, Side::Right, 216);
+        let (x, y) = position(&GAME, at(Side::Right), 216);
         assert_eq!((x + 216, y), (100 + 1280 - 10, 165));
     }
 
     #[test]
     fn a_game_narrower_than_the_panel_keeps_it_at_its_left_edge() {
         let narrow = Place { width: 150, ..GAME };
-        assert_eq!(position(&narrow, Side::Right, 216).0, 100);
+        assert_eq!(position(&narrow, at(Side::Right), 216).0, 100);
     }
 
     #[test]
     fn it_follows_a_game_on_a_screen_to_the_left() {
         let left = Place { x: -1920, y: -30, ..GAME };
-        assert_eq!(position(&left, Side::Left, 216), (-1910, 85));
+        assert_eq!(position(&left, at(Side::Left), 216), (-1910, 85));
+    }
+
+    #[test]
+    fn it_can_be_moved_down_but_not_onto_the_deploy_bar_or_the_corner_buttons() {
+        let y = |down| position(&GAME, Look { down, ..Look::default() }, 216).1;
+        assert_eq!((y(0.5), y(2.0), y(-1.0), y(f64::NAN)), (50 + 360, 50 + 432, 50 + 86, 50 + 115));
     }
 }

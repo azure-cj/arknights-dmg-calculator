@@ -6,7 +6,7 @@
 //! "nothing, it's over" once the session has ended here, and it then stops
 //! capturing by itself: ending never has to wait for the main thread.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use dps_capture::fed::{self, Fed, Feed};
@@ -17,10 +17,11 @@ use jni::JNIEnv;
 use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_live_screen::LiveScreen;
 
-use crate::panel::{panel, Panel};
+use crate::panel::{panel, Look, Panel};
 
 struct Session {
     id: i64,
+    app: AppHandle,
     feed: Feed,
     /// The panel as JSON.
     panel: String,
@@ -28,8 +29,9 @@ struct Session {
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 static SESSIONS: AtomicI64 = AtomicI64::new(0);
-static PANEL_WANTED: AtomicBool = AtomicBool::new(true);
-static PANEL_RIGHT: AtomicBool = AtomicBool::new(false);
+static LOOK: Mutex<Option<Look>> = Mutex::new(None);
+/// How many lines fit on the panel, as Kotlin last said.
+static ROOM: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 fn session() -> MutexGuard<'static, Option<Session>> {
     SESSION.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -40,9 +42,12 @@ fn current(slot: &mut Option<Session>, id: i64) -> Option<&mut Session> {
     slot.as_mut().filter(|session| session.id == id)
 }
 
-pub fn set_panel(show: bool, right: bool) {
-    PANEL_WANTED.store(show, Ordering::Relaxed);
-    PANEL_RIGHT.store(right, Ordering::Relaxed);
+pub fn set_panel(look: Look) {
+    *LOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(look);
+}
+
+fn look() -> Look {
+    LOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).unwrap_or_default()
 }
 
 /// Asks the player to share the screen and returns where its pictures come
@@ -51,8 +56,8 @@ pub fn open(app: &AppHandle) -> Result<(i64, Fed), String> {
     let (feed, source) = fed::feed();
     let id = SESSIONS.fetch_add(1, Ordering::Relaxed) + 1;
     let nothing = serde_json::to_string(&Panel::default()).map_err(|e| e.to_string())?;
-    *session() = Some(Session { id, feed, panel: nothing });
-    let started = app.state::<LiveScreen<Wry>>().start(id, PANEL_WANTED.load(Ordering::Relaxed));
+    *session() = Some(Session { id, app: app.clone(), feed, panel: nothing });
+    let started = app.state::<LiveScreen<Wry>>().start(id, look().show);
     if let Err(why) = started {
         close(id);
         return Err(why);
@@ -69,8 +74,8 @@ pub fn close(id: i64) {
 }
 
 /// Brings the panel up to date.
-pub fn show(id: i64, update: &Update) {
-    let now = panel(update, PANEL_WANTED.load(Ordering::Relaxed), PANEL_RIGHT.load(Ordering::Relaxed));
+pub fn show(app: &AppHandle, id: i64, update: &Update) {
+    let now = panel(update, look(), &crate::live::form_name(app), ROOM.load(Ordering::Relaxed));
     if let (Ok(json), Some(session)) = (serde_json::to_string(&now), current(&mut session(), id)) {
         session.panel = json;
     }
@@ -97,10 +102,27 @@ pub extern "system" fn Java_io_github_azurecj_livedps_screen_ScreenBridge_frame<
 }
 
 /// `ScreenBridge.panel`: what the panel shows, or null when it's over.
+/// `room` is how many lines fit on it.
 #[no_mangle]
-pub extern "system" fn Java_io_github_azurecj_livedps_screen_ScreenBridge_panel<'a>(env: JNIEnv<'a>, _: JClass<'a>, id: jlong) -> jstring {
+pub extern "system" fn Java_io_github_azurecj_livedps_screen_ScreenBridge_panel<'a>(
+    env: JNIEnv<'a>,
+    _: JClass<'a>,
+    id: jlong,
+    room: jint,
+) -> jstring {
+    ROOM.store(usize::try_from(room).unwrap_or(1), Ordering::Relaxed);
     let json = current(&mut session(), id).map(|session| session.panel.clone());
     json.and_then(|json| env.new_string(json).ok()).map_or(std::ptr::null_mut(), |text| text.into_raw())
+}
+
+/// `ScreenBridge.nextForm`: the boss's form was tapped on the panel.
+#[no_mangle]
+pub extern "system" fn Java_io_github_azurecj_livedps_screen_ScreenBridge_nextForm<'a>(_: JNIEnv<'a>, _: JClass<'a>, id: jlong) {
+    // Not with the session still locked: the watch may be waiting for it.
+    let Some(app) = current(&mut session(), id).map(|session| session.app.clone()) else {
+        return;
+    };
+    crate::live::next_form(&app);
 }
 
 /// `ScreenBridge.ended`: the capture was turned off outside the app.

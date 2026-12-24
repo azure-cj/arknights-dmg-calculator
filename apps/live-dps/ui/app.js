@@ -12,8 +12,11 @@ const STORE_KEY = 'livedps.v1';
 // which of forms ({ name, def, res }) it is in now, if it has any. Typed
 // numbers have no pick.
 const DEFAULT_ENEMY = { def: 300, res: 20, targets: 1, pick: null };
-// The panel over the game in live mode: shown or not, and at which edge.
-const DEFAULT_PANEL = { show: true, side: 'left' };
+// The panel over the game in live mode: shown or not, at which edge, how big,
+// with everyone or only the skills that are on, and (on PC) how far down.
+const DEFAULT_PANEL = { show: true, side: 'left', size: 'medium', only_skills: false, down: 0.16 };
+const SIZES = { small: 'Small', medium: 'Medium', large: 'Large' };
+const CLASSES = ['Vanguard', 'Guard', 'Defender', 'Sniper', 'Caster', 'Medic', 'Supporter', 'Specialist'];
 const RARITY_COLOR = { 6: '#F2A33A', 5: '#E8C547', 4: '#B79CFF', 3: '#4CC3FF', 2: '#9FD27A', 1: '#AEB6C2' };
 const integer = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 
@@ -21,6 +24,11 @@ const ICON_CLOSE =
   '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
 const ICON_CHEVRON =
   '<svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>';
+
+const ICON_CHECK =
+  '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>';
+const ICON_PLUS =
+  '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
@@ -47,13 +55,20 @@ function loadSaved() {
     if (value && Array.isArray(value.squad)) {
       const panel = { ...DEFAULT_PANEL, ...value.panel };
       if (panel.side !== 'right') panel.side = 'left';
+      if (!SIZES[panel.size]) panel.size = 'medium';
       panel.show = Boolean(panel.show);
-      return { squad: value.squad, enemy: { ...DEFAULT_ENEMY, ...value.enemy }, panel };
+      panel.only_skills = Boolean(panel.only_skills);
+      panel.down = Number(panel.down) || DEFAULT_PANEL.down;
+      // Older versions let the same operator in twice, which the game doesn't.
+      const squad = value.squad.filter((member, i, all) => all.findIndex((other) => other.id === member.id) === i);
+      // `last` is the last battle's result, `told` whether the first start
+      // was explained.
+      return { squad, enemy: { ...DEFAULT_ENEMY, ...value.enemy }, panel, last: value.last || null, told: Boolean(value.told) };
     }
   } catch (_) {
     // First run, or storage isn't readable.
   }
-  return { squad: [], enemy: { ...DEFAULT_ENEMY }, panel: { ...DEFAULT_PANEL } };
+  return { squad: [], enemy: { ...DEFAULT_ENEMY }, panel: { ...DEFAULT_PANEL }, last: null, told: false };
 }
 
 function persist() {
@@ -63,6 +78,27 @@ function persist() {
     // Storage unavailable: the squad lasts until the app closes.
   }
 }
+
+// ------------------------------------------------------------- pressed or not
+
+// A field says it changed as soon as something else is pressed. Drawing the
+// page anew at that moment would take the pressed button away before its
+// click, so that waits until the mouse button is up again.
+let pressed = false;
+let waiting = [];
+
+function released() {
+  pressed = false;
+  const ready = waiting;
+  waiting = [];
+  // The click itself comes right after this event.
+  setTimeout(() => ready.forEach((go) => go()));
+}
+
+window.addEventListener('pointerdown', () => (pressed = true), true);
+for (const end of ['pointerup', 'pointercancel', 'blur']) window.addEventListener(end, (event) => (end !== 'blur' || event.target === window) && released(), true);
+
+const letGo = () => (pressed ? new Promise((go) => waiting.push(go)) : Promise.resolve());
 
 // ------------------------------------------------------------- data from Rust
 
@@ -86,12 +122,20 @@ function currentEnemy() {
   };
 }
 
-// What the numbers are worked out against, in a few words. Safe as HTML.
+// Whom the numbers are worked out against, in a few words.
 function versus() {
   const { def, res } = currentEnemy();
   const { pick } = saved.enemy;
-  const form = pick && formOf(pick);
-  return `vs ${pick ? `${esc(pick.name)} · ` : ''}${form ? `${esc(form.name)} · ` : ''}DEF ${num(def)} · RES ${num(res)}`;
+  if (!pick) return `vs DEF ${num(def)} · RES ${num(res)}`;
+  const form = formOf(pick);
+  return `vs ${pick.name}${form ? ` · ${form.name}` : ''}`;
+}
+
+// The enemy as live mode takes it: with the forms it can change to, so that
+// the panel on the phone can switch them too.
+function liveEnemy() {
+  const { pick } = saved.enemy;
+  return { ...currentEnemy(), forms: pick?.forms || [], form: pick?.form || 0 };
 }
 
 const formOf = (pick) => pick.forms?.[pick.form];
@@ -153,17 +197,55 @@ function fillAvatars(root) {
 // --------------------------------------------------------------------- sheets
 
 const layer = $('#sheet-layer');
-let editing = null; // { index, id, build } while the build sheet is open
+let editing = null; // { id, build } while the build sheet is open
+let openedFrom = null; // what had the focus before the sheet
 
 function openSheet(html) {
+  // Taking a step back is for the screen it was made on.
+  $('.toast')?.remove();
+  openedFrom = document.activeElement;
   layer.innerHTML =
     '<div class="scrim" data-close></div>' +
     `<section class="sheet" role="dialog" aria-modal="true"><div class="handle" aria-hidden="true"></div>${html}</section>`;
   layer.hidden = false;
+  // Nothing behind the sheet can be reached or scrolled while it's open.
+  $('#app').inert = true;
+  document.documentElement.classList.add('sheet-open');
   // Android's back button goes back in history, so it closes the sheet.
   history.pushState({ sheet: true }, '');
   wireClose();
+  wireDrag($('.sheet', layer));
   return $('.sheet', layer);
+}
+
+// The sheet's top can be pulled down to close it, as its handle promises.
+function wireDrag(sheet) {
+  let from = null;
+  let by = 0;
+  sheet.addEventListener('pointerdown', (event) => {
+    if (!event.target.closest('.handle, .sheet-head') || event.target.closest('button')) return;
+    from = event.clientY;
+    by = 0;
+    sheet.setPointerCapture(event.pointerId);
+    sheet.style.transition = 'none';
+  });
+  sheet.addEventListener('pointermove', (event) => {
+    if (from == null) return;
+    by = Math.max(0, event.clientY - from);
+    sheet.style.transform = `translateY(${by}px)`;
+  });
+  const done = () => {
+    if (from == null) return;
+    from = null;
+    sheet.style.transition = '';
+    sheet.style.transform = '';
+    if (by > 80) history.back();
+  };
+  sheet.addEventListener('pointerup', done);
+  sheet.addEventListener('pointercancel', () => {
+    by = 0;
+    done();
+  });
 }
 
 // Replaces what the open sheet shows, keeping its history entry.
@@ -180,10 +262,39 @@ function wireClose() {
 
 window.addEventListener('popstate', () => {
   if (layer.hidden) return;
+  // What was being typed counts too: leaving the field saves it.
+  if (layer.contains(document.activeElement)) document.activeElement.blur();
   layer.hidden = true;
   layer.innerHTML = '';
+  $('#app').inert = false;
+  document.documentElement.classList.remove('sheet-open');
   editing = null;
+  // Whatever was changed in it is saved already.
+  renderSquad();
+  if (openedFrom?.isConnected) openedFrom.focus({ preventScroll: true });
 });
+
+window.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !layer.hidden) history.back();
+});
+
+// A short message above the bottom bar, with a way to take the step back.
+let toastTimer = 0;
+
+function toast(text, label, action) {
+  $('.toast')?.remove();
+  const node = document.createElement('div');
+  node.className = 'toast';
+  node.setAttribute('role', 'status');
+  node.innerHTML = `<span>${esc(text)}</span><button type="button">${esc(label)}</button>`;
+  $('button', node).onclick = () => {
+    node.remove();
+    action();
+  };
+  document.body.append(node);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => node.remove(), 6000);
+}
 
 // ------------------------------------------------------------------ first run
 
@@ -235,45 +346,101 @@ async function downloadData() {
 // ----------------------------------------------------------------------- home
 
 function showHome() {
-  const e = saved.enemy;
   $('#app').innerHTML = `
     <header class="top">
       <h1>Live DPS</h1>
-      <span class="tag" title="Game data from the English server">EN</span>
+      <span class="faint small">English server</span>
     </header>
-    ${liveCard()}
-    <section class="section" aria-labelledby="squad-title">
-      <div class="section-head">
-        <h2 class="label" id="squad-title">Squad · <span id="squad-count">0</span></h2>
-        <span class="faint small" id="versus"></span>
+    <div class="cols">
+      <div class="col">
+        ${canLive ? '' : notHereCard()}
+        ${lastCard()}
+        <section class="section" aria-labelledby="enemy-title">
+          <h2 class="label" id="enemy-title">Stage and enemy</h2>
+          <div id="picked"></div>
+          <details class="fold" id="own-numbers">
+            <summary><span class="grow">Set the numbers yourself</span><span class="faint" id="own-summary"></span>${ICON_CHEVRON}</summary>
+            <div class="grid3">
+              <label class="lbl">DEF<input class="field num" id="def" type="number" inputmode="numeric" min="0"></label>
+              <label class="lbl">RES<input class="field num" id="res" type="number" inputmode="numeric" min="0" max="100"></label>
+              <label class="lbl">Targets hit<input class="field num" id="targets" type="number" inputmode="numeric" min="1"></label>
+            </div>
+          </details>
+        </section>
       </div>
-      <ul class="rows" id="squad"></ul>
-      <button class="btn dashed" id="add" type="button">+ Add operator</button>
-    </section>
-    <section class="section" aria-labelledby="enemy-title">
-      <h2 class="label" id="enemy-title">Enemy</h2>
-      <div id="picked"></div>
-      <div class="grid3">
-        <label class="lbl">DEF<input class="field num" id="def" type="number" inputmode="numeric" min="0" value="${esc(e.def)}"></label>
-        <label class="lbl">RES<input class="field num" id="res" type="number" inputmode="numeric" min="0" max="100" value="${esc(e.res)}"></label>
-        <label class="lbl">Targets hit<input class="field num" id="targets" type="number" inputmode="numeric" min="1" value="${esc(e.targets)}"></label>
+      <section class="section col main" aria-labelledby="squad-title">
+        <div class="section-head">
+          <h2 class="label" id="squad-title">Squad</h2>
+          <span class="faint small" id="squad-count"></span>
+        </div>
+        <ul class="rows" id="squad"></ul>
+        <button class="btn dashed" id="add" type="button">${ICON_PLUS} Add operators</button>
+      </section>
+      <div class="col rest">
+        ${canLive ? panelSettings() : ''}
+        <details class="fold">
+          <summary><span class="grow">What the numbers count</span>${ICON_CHEVRON}</summary>
+          <p class="faint small">Damage while a skill is on, worked out from the game's data. Talents that depend on the fight count only when you switch them on in an operator's build. Not counted yet: class traits, module effects beyond stats, and buffs from teammates.</p>
+        </details>
       </div>
-      <p class="faint small">Talents that depend on the fight count only when you switch them on in an operator's build. Not included yet: traits, module effects beyond stats, and buffs from teammates.</p>
-    </section>`;
+    </div>
+    ${
+      canLive
+        ? `<div class="dock">
+      <p class="error" id="live-note"${liveNote ? '' : ' hidden'}>${esc(liveNote)}</p>
+      <button class="btn primary" id="live" type="button">Start live</button>
+      <p class="faint small" id="ready"></p>
+    </div>`
+        : ''
+    }`;
   for (const key of ['def', 'res', 'targets']) {
     $(`#${key}`).addEventListener('change', (event) => {
       saved.enemy[key] = Number(event.target.value) || 0;
       // Other numbers than the picked enemy's: it's no longer that one.
       if (key !== 'targets') saved.enemy.pick = null;
       persist();
-      renderPicked();
+      letGo().then(renderPicked);
       renderSquad();
     });
   }
   renderPicked();
+  wirePanel();
+  $('#last')?.addEventListener('click', openLast);
   $('#add').addEventListener('click', openSearch);
-  $('#live')?.addEventListener('click', wholeScreen ? () => startLive(0) : openWindows);
+  $('#live')?.addEventListener('click', nextStep);
   renderSquad();
+}
+
+// The button at the bottom always does what comes next.
+function nextStep() {
+  if (!saved.squad.length) openSearch();
+  else if (!wholeScreen) openWindows();
+  else if (!saved.told) explainStart();
+  else startLive(0);
+}
+
+// Android asks for three things in a row, two of them on pages of its own:
+// said once, before the first of them appears.
+function explainStart() {
+  const sheet = openSheet(`
+    <div class="sheet-head">
+      <h2 class="grow">Before the first start</h2>
+      <button class="icon-btn" type="button" data-close aria-label="Close">${ICON_CLOSE}</button>
+    </div>
+    <p class="muted">Android will ask you for these, one after the other:</p>
+    <ol class="steps">
+      ${saved.panel.show ? '<li><b>Display over other apps</b><span>Shows the numbers on top of the game. Switch it on for Live DPS, then come back here.</span></li>' : ''}
+      <li><b>Notifications</b><span>Lets you stop live mode without opening the app.</span></li>
+      <li><b>Sharing your screen</b><span>How the app sees the battle. The pictures are read on this phone and never sent anywhere. Android asks this every time.</span></li>
+    </ol>
+    <p class="muted">Then open the game and start your stage.</p>
+    <button class="btn primary" type="button" id="understood">Continue</button>`);
+  $('#understood', sheet).addEventListener('click', () => {
+    saved.told = true;
+    persist();
+    history.back();
+    startLive(0);
+  });
 }
 
 // The enemy picked, or the button to pick one. The same in live mode.
@@ -286,9 +453,11 @@ function renderPicked() {
         <span class="grow"><span class="name">${esc(pick.name)}</span><span class="sub">${esc(pick.stage ? stageLine(pick.stage) : 'Usual stats, no stage picked')}</span></span>
         ${rankTag(pick.rank)}${ICON_CHEVRON}
       </button>
-      ${formSwitch(pick)}
-      <p class="faint small">Skill damage is worked out as if this enemy is the one being hit.${pick.forms?.length ? " When it changes form, tap the new one: the app can't see that by itself." : ''}</p>`
-    : '<button class="btn dashed" id="pick-enemy" type="button">Pick a stage and its boss or enemy</button>';
+      ${formSwitch(pick)}`
+    : `<button class="card picked" id="pick-enemy" type="button">
+        <span class="grow"><span class="name">Pick your stage</span><span class="sub">Then its boss, or the enemy you want to hit</span></span>
+        ${ICON_CHEVRON}
+      </button>`;
   $('#pick-enemy').addEventListener('click', openEnemies);
   for (const node of $$('[data-form]', box)) {
     node.addEventListener('click', () => {
@@ -298,6 +467,12 @@ function renderPicked() {
       $(`[data-form="${form}"]`)?.focus();
     });
   }
+  const own = $('#own-summary');
+  if (!own) return;
+  const { def, res } = currentEnemy();
+  const targets = Math.max(1, Math.round(Number(saved.enemy.targets) || 1));
+  own.textContent = `DEF ${num(def)} · RES ${num(res)}${targets > 1 ? ` · ${targets} hit` : ''}`;
+  for (const key of ['def', 'res', 'targets']) $(`#${key}`).value = saved.enemy[key];
 }
 
 // The boss's forms, to switch between while it's being fought.
@@ -306,33 +481,20 @@ function formSwitch(pick) {
   const buttons = pick.forms.map(
     (form, i) => `<button type="button" data-form="${i}" aria-pressed="${i === pick.form}">${esc(form.name)}<span>DEF ${num(form.def)} · RES ${num(form.res)}</span></button>`,
   );
-  return `<div class="seg forms" role="group" aria-label="Form of ${esc(pick.name)}">${buttons.join('')}</div>`;
+  const how = wholeScreen && saved.panel.show ? 'tap its form on the panel over the game, or here' : 'tap its new form here';
+  return `<div class="seg forms" role="group" aria-label="Form of ${esc(pick.name)}">${buttons.join('')}</div>
+    <p class="faint small">When it changes in the fight, ${how}.</p>`;
 }
 
 const stageLine = (stage) => [stage.code, stage.name, stage.mode].filter(Boolean).join(' · ');
 const rankTag = (rank) => (rank === 'normal' ? '' : `<span class="rank ${rank === 'boss' ? 'boss' : ''}">${rank === 'boss' ? 'Boss' : 'Elite'}</span>`);
 
-// The card at the top of the home screen: live mode where the device has
-// it, and what's still to come where it doesn't.
-function liveCard() {
-  if (!canLive) {
-    return `
-    <section class="card" aria-labelledby="overlay-title">
-      <span class="soon">Not here yet</span>
-      <h2 id="overlay-title">Live overlay</h2>
-      <p>Counting damage while you play works on Android and Windows so far, not on this device. You can still set up your squad and compare their damage.</p>
-    </section>`;
-  }
+// In place of live mode where the device doesn't have it.
+function notHereCard() {
   return `
     <section class="card" aria-labelledby="overlay-title">
-      <h2 id="overlay-title">Live</h2>
-      <p>${
-        wholeScreen
-          ? "Reads the screen while you play and counts each operator's damage as the battle goes. Android asks you to share the screen; nothing leaves this phone. Then open the game and start a stage."
-          : "Watches the game's window and counts each operator's damage as the battle goes. Open the game first: an emulator, or scrcpy showing your phone."
-      }</p>
-      <button class="btn primary" id="live" type="button" disabled>Start live</button>
-      <p class="error" id="live-note"${liveNote ? '' : ' hidden'}>${esc(liveNote)}</p>
+      <h2 id="overlay-title">No live mode on this device</h2>
+      <p>Counting damage while you play works on Android and Windows. You can still set up your squad here and compare their damage.</p>
     </section>`;
 }
 
@@ -342,38 +504,51 @@ async function renderSquad() {
   const list = $('#squad');
   if (!list) return;
   const mine = ++squadRenders;
-  $('#squad-count').textContent = saved.squad.length;
-  $('#versus').innerHTML = versus();
-  const start = $('#live');
-  if (start) start.disabled = !saved.squad.length;
-  if (!saved.squad.length) {
-    list.innerHTML = '<li class="empty faint small">No operators yet. Add the ones you bring to a stage.</li>';
+  const count = saved.squad.length;
+  $('#squad-count').textContent = count ? `${count} · DPS while the skill is on` : '';
+  // With nobody in the squad, the button at the bottom is the one that adds.
+  $('#add').hidden = canLive && !count;
+  markStart();
+  if (!count) {
+    list.innerHTML = '<li class="empty faint">No operators yet. Each one you add starts fully upgraded, and you can set your own build after.</li>';
     return;
   }
-  const rows = await Promise.all(saved.squad.map((member, index) => squadRow(member, index)));
+  const rows = await Promise.all(saved.squad.map(squadRow));
+  await letGo();
   if (mine !== squadRenders) return;
+  const focused = focusedIn(list);
   list.innerHTML = rows.join('');
-  for (const node of $$('[data-index]', list)) {
-    node.addEventListener('click', () => openBuild(Number(node.dataset.index)));
-  }
+  for (const node of $$('[data-member]', list)) node.addEventListener('click', () => openBuild(node.dataset.member));
   fillAvatars(list);
+  if (focused) $(focused, list)?.focus({ preventScroll: true });
 }
 
-async function squadRow(member, index) {
+// The button at the bottom of the home screen, and the line under it.
+function markStart() {
+  const start = $('#live');
+  if (!start) return;
+  const count = saved.squad.length;
+  start.disabled = Boolean(live);
+  if (live) start.textContent = 'Starting…';
+  else start.textContent = count ? 'Start live' : 'Add operators';
+  $('#ready').textContent = count ? `${count} ${count === 1 ? 'operator' : 'operators'} ${versus()}` : 'Add the operators you bring, then start.';
+}
+
+async function squadRow(member) {
   try {
     const op = await operatorDetail(member.id);
     const report = await compute(member.id, member.build);
     const h = report.headline;
     const value = h.value == null ? h.label : `${h.approx ? '~' : ''}${num(h.value)}`;
     const unit = h.value == null ? 'not counted' : `${h.label}${h.approx ? ', approx.' : ''}`;
-    return `<li><button class="row" type="button" data-index="${index}">
+    return `<li><button class="row" type="button" data-member="${esc(member.id)}">
         ${tile(op, 40, member.build.elite)}
         <span class="grow"><span class="name">${esc(op.name)}</span><span class="sub">${esc(buildSummary(op, member.build))}</span></span>
         <span class="value"><span class="num">${esc(value)}</span><span class="sub">${esc(unit)}</span></span>
         ${ICON_CHEVRON}
       </button></li>`;
   } catch (err) {
-    return `<li><button class="row" type="button" data-index="${index}">
+    return `<li><button class="row" type="button" data-member="${esc(member.id)}">
         <span class="grow"><span class="name">${esc(member.id)}</span><span class="sub error">${esc(err)}</span></span>
         ${ICON_CHEVRON}
       </button></li>`;
@@ -389,62 +564,118 @@ function buildSummary(op, b) {
 
 // --------------------------------------------------------------------- search
 
+// Operators taken out of the squad since the app opened, with their builds:
+// put back, they are as they were.
+const removed = new Map();
+
 function openSearch() {
   const sheet = openSheet(`
     <div class="sheet-head">
-      <h2 class="grow">Add operator</h2>
+      <h2 class="grow">Add operators</h2>
       <button class="icon-btn" type="button" data-close aria-label="Close">${ICON_CLOSE}</button>
     </div>
     <input class="field" id="query" type="search" placeholder="Search by name" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Operator name">
-    <ul class="rows" id="results"><li class="empty faint small">Type a name, for example Exusiai.</li></ul>`);
+    <div class="filters" id="classes" role="group" aria-label="Class">
+      ${['All', ...CLASSES].map((name, i) => `<button type="button" data-class="${i ? name : ''}" aria-pressed="${!i}">${name}</button>`).join('')}
+    </div>
+    <p class="error" id="add-error" hidden></p>
+    <ul class="rows" id="results"></ul>
+    <div class="sheet-foot">
+      <span class="grow muted small" id="added"></span>
+      <button class="btn primary" type="button" data-close>Done</button>
+    </div>`);
+  sheet.classList.add('tall');
   const input = $('#query', sheet);
   let latest = 0;
-  input.addEventListener('input', async () => {
+  let wanted = '';
+  const search = async () => {
     const mine = ++latest;
     let results = [];
     try {
-      results = await invoke('search', { query: input.value });
+      results = await invoke('search', { query: input.value, class: wanted || null });
     } catch (_) {
       // Shown as "no match".
     }
-    if (mine === latest) showResults(results, input.value);
-  });
-  setTimeout(() => input.focus(), 60);
+    if (mine === latest) showResults(results);
+  };
+  input.addEventListener('input', search);
+  for (const node of $$('[data-class]', sheet)) {
+    node.addEventListener('click', () => {
+      wanted = node.dataset.class;
+      for (const other of $$('[data-class]', sheet)) other.setAttribute('aria-pressed', String(other === node));
+      search();
+    });
+  }
+  markAdded();
+  search();
+  // On a phone the keyboard would hide the list there is to choose from.
+  if (!wholeScreen) setTimeout(() => input.focus(), 60);
 }
 
-function showResults(results, query) {
+function showResults(results) {
   const list = $('#results');
   if (!list) return;
   if (!results.length) {
-    const hint = query.trim() ? 'No operator matches that name.' : 'Type a name, for example Exusiai.';
-    list.innerHTML = `<li class="empty faint small">${hint}</li>`;
+    list.innerHTML = '<li class="empty faint">No operator matches that.</li>';
     return;
   }
   // Pictures are only fetched once the list is short, to go easy on the wiki.
   const load = results.length <= 8;
   list.innerHTML = results
     .map(
-      (op) => `<li><button class="row" type="button" data-id="${esc(op.id)}">
-        ${tile(op, 36, 2, { load })}
+      (op) => `<li><button class="row pickable" type="button" data-id="${esc(op.id)}">
+        ${tile(op, 40, 2, { load })}
         <span class="grow"><span class="name">${esc(op.name)}</span><span class="sub">${op.rarity}★ ${esc(op.class)} · ${esc(capitalize(op.damage_type))}</span></span>
+        <span class="mark">${ICON_PLUS}</span>
       </button></li>`,
     )
     .join('');
-  for (const node of $$('[data-id]', list)) node.addEventListener('click', () => addOperator(node.dataset.id));
+  for (const node of $$('[data-id]', list)) node.addEventListener('click', () => toggleOperator(node.dataset.id));
+  markAdded();
   fillAvatars(list);
 }
 
-async function addOperator(id) {
-  try {
-    const build = await invoke('default_build', { id });
-    saved.squad.push({ id, build });
-    persist();
-    renderSquad();
-    openBuild(saved.squad.length - 1, true);
-  } catch (err) {
-    const list = $('#results');
-    if (list) list.innerHTML = `<li class="empty error">${esc(err)}</li>`;
+// Shows who in the list is in the squad, and how many that makes.
+function markAdded() {
+  const added = $('#added');
+  if (!added) return;
+  const inSquad = new Set(saved.squad.map((member) => member.id));
+  added.textContent = inSquad.size ? `${inSquad.size} in your squad` : 'Tap to add';
+  for (const node of $$('#results [data-id]')) {
+    const on = inSquad.has(node.dataset.id);
+    if (node.getAttribute('aria-pressed') === String(on)) continue;
+    node.setAttribute('aria-pressed', String(on));
+    $('.mark', node).innerHTML = on ? ICON_CHECK : ICON_PLUS;
   }
+}
+
+// A tap adds an operator, another takes it out again: the list stays open,
+// so a whole squad is a dozen taps.
+async function toggleOperator(id) {
+  const error = $('#add-error');
+  if (error) error.hidden = true;
+  const at = saved.squad.findIndex((member) => member.id === id);
+  if (at >= 0) {
+    for (const gone of saved.squad.filter((member) => member.id === id)) removed.set(id, gone);
+    saved.squad = saved.squad.filter((member) => member.id !== id);
+  } else {
+    try {
+      const build = removed.get(id)?.build || (await invoke('default_build', { id }));
+      // A second tap may have been faster than the answer.
+      if (saved.squad.some((member) => member.id === id)) return;
+      saved.squad.push({ id, build });
+    } catch (err) {
+      if (error) {
+        error.hidden = false;
+        error.textContent = String(err);
+      }
+      return;
+    }
+  }
+  persist();
+  markAdded();
+  // The list was closed before the answer came.
+  if (layer.hidden) renderSquad();
 }
 
 // ---------------------------------------------------------------- enemy sheet
@@ -467,7 +698,7 @@ function showEnemySearch(query = '') {
       <h2 class="grow">Pick a stage or enemy</h2>
       <button class="icon-btn" type="button" data-close aria-label="Close">${ICON_CLOSE}</button>
     </div>
-    <input class="field" id="enemy-query" type="search" placeholder="Stage or enemy, for example 7-18" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Stage or enemy">
+    <input class="field" id="enemy-query" type="search" placeholder="Stage or enemy" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Stage or enemy">
     <div class="stack" id="enemy-results"></div>`);
   const input = $('#enemy-query', sheet);
   input.value = query;
@@ -484,6 +715,7 @@ function showEnemySearch(query = '') {
   };
   input.addEventListener('input', search);
   search();
+  // Nothing can be picked before something is typed.
   setTimeout(() => input.focus(), 60);
 }
 
@@ -491,7 +723,7 @@ function showFound({ stages, enemies }, query, problem) {
   const box = $('#enemy-results');
   if (!box) return;
   if (problem || (!stages.length && !enemies.length)) {
-    const hint = query.trim() ? 'No stage or enemy matches that.' : "Type a stage's code or name, or an enemy's name.";
+    const hint = query.trim() ? 'No stage or enemy matches that.' : "Type your stage's code, like 7-18, or its name. You can also search for an enemy.";
     box.innerHTML = problem ? `<p class="error">${esc(problem)}</p>` : `<p class="faint small">${hint}</p>`;
     return;
   }
@@ -584,19 +816,29 @@ async function setEnemy(enemy) {
   persist();
   renderPicked();
   if (live?.shown) {
-    $('#live-versus').innerHTML = versus();
     await tellEnemy();
     return;
   }
-  for (const key of ['def', 'res', 'targets']) $(`#${key}`).value = saved.enemy[key];
   renderSquad();
+}
+
+// The form was switched on the panel over the game, or went back to the first
+// with a new battle: live mode counts against it already, so the page only
+// has to follow.
+function formSwitched(form) {
+  const { pick } = saved.enemy;
+  if (!pick?.forms?.[form]) return;
+  const { def, res } = pick.forms[form];
+  saved.enemy = { ...saved.enemy, def, res, pick: { ...pick, form } };
+  persist();
+  renderPicked();
 }
 
 // Tells the running watch whom to count against from here on.
 async function tellEnemy() {
   let problem = '';
   try {
-    await invoke('live_enemy', { squad: squadFor(), enemy: currentEnemy() });
+    await invoke('live_enemy', { squad: squadFor(), enemy: liveEnemy() });
   } catch (err) {
     problem = `Still counting against the enemy before: ${err}`;
   }
@@ -608,13 +850,12 @@ async function tellEnemy() {
 
 // ---------------------------------------------------------------- build sheet
 
-async function openBuild(index, replace = false) {
-  const member = saved.squad[index];
+// Changes are saved as they're made, so there's no way to lose them.
+async function openBuild(id) {
+  const member = saved.squad.find((one) => one.id === id);
   if (!member) return;
-  editing = { index, id: member.id, build: clone(member.build) };
-  const html = '<div class="stack" id="build"><p class="faint small">Loading…</p></div>';
-  if (replace && !layer.hidden) swapSheet(html);
-  else openSheet(html);
+  editing = { id, build: clone(member.build) };
+  openSheet('<div class="stack" id="build"><p class="faint small">Loading…</p></div>');
   await renderBuild();
 }
 
@@ -641,11 +882,24 @@ async function renderBuild() {
   } catch (err) {
     error = String(err);
   }
+  await letGo();
   const box = $('#build');
   if (!box || !editing || mine !== buildRenders) return;
+  const focused = focusedIn(box);
   box.innerHTML = buildSheet(op, build, report, error);
   wireBuild(box, op);
   fillAvatars(box);
+  if (focused) $(focused, box)?.focus({ preventScroll: true });
+}
+
+// A selector for the control that has the focus, to find it again once the
+// sheet is drawn anew.
+function focusedIn(box) {
+  const node = document.activeElement;
+  if (!node || !box.contains(node)) return null;
+  if (node.id) return `#${node.id}`;
+  const [name] = node.getAttributeNames().filter((attribute) => attribute.startsWith('data-'));
+  return name ? `${node.localName}[${name}="${node.getAttribute(name)}"]` : null;
 }
 
 function buildSheet(op, b, report, error) {
@@ -683,19 +937,16 @@ function buildSheet(op, b, report, error) {
     }
   }
 
-  let preview = '';
+  // What the build comes to: always in sight at the bottom.
+  let result = '';
   if (report) {
     const chosen = b.skill != null ? report.skills[b.skill] : null;
-    const skillPart =
+    result =
       chosen && chosen.value != null
-        ? `S${b.skill + 1} <span class="num accent">${chosen.approx ? '~' : ''}${num(chosen.value)}</span> <span class="faint small">${esc(chosen.unit)}</span>`
-        : '';
-    const none = op.deals_damage ? 'Pick a skill: only skills are counted' : 'Heals or supports: not counted in damage';
-    preview = `<div class="preview">
-        <span class="faint small">${versus()} · ATK ${num(report.stats.atk)} · attacks every ${report.stats.interval.toFixed(2)} s</span>
-        <span>${skillPart || none}</span>
-      </div>`;
+        ? `<span><span class="num accent">${chosen.approx ? '~' : ''}${num(chosen.value)}</span> <span class="muted small">S${b.skill + 1} ${esc(chosen.unit)}</span></span><span class="faint small">${esc(versus())}</span>`
+        : `<span class="muted small">${op.deals_damage ? 'Pick a skill: only skills are counted' : 'Heals or supports: not counted in damage'}</span>`;
   }
+  const stats = report ? `<p class="faint small">ATK ${num(report.stats.atk)} · attacks every ${report.stats.interval.toFixed(2)} s</p>` : '';
 
   return `
     <div class="sheet-head">
@@ -704,29 +955,28 @@ function buildSheet(op, b, report, error) {
         <h2>${esc(op.name)}</h2>
         <span class="faint small">${op.rarity}★ ${esc(op.class)} · ${esc(capitalize(op.damage_type))}</span>
       </div>
-      <button class="icon-btn" type="button" data-close aria-label="Close without saving">${ICON_CLOSE}</button>
+      <button class="icon-btn" type="button" data-close aria-label="Close">${ICON_CLOSE}</button>
     </div>
+    <div class="lbl" role="radiogroup" aria-label="Skill">Skill<div class="skills">${skills}</div></div>
+    ${levelCap ? `<div class="lbl" role="group" aria-label="Skill level">Skill level<div class="chips five">${skillLevels}</div></div>` : ''}
+    ${modules}
+    <div class="lbl" role="group" aria-label="Promotion">Promotion<div class="seg">${elites}</div></div>
     <div class="grid2">
-      <div class="lbl" role="group" aria-label="Promotion">Promotion<div class="seg">${elites}</div></div>
       <label class="lbl">Level (max ${op.max_levels[b.elite]})
         <input class="field num" id="level" type="number" inputmode="numeric" min="1" max="${op.max_levels[b.elite]}" value="${b.level}">
       </label>
-    </div>
-    <div class="grid21">
-      <div class="lbl" role="group" aria-label="Potential">Potential<div class="chips">${potentials}</div></div>
       <label class="lbl">Trust %
         <input class="field num" id="trust" type="number" inputmode="numeric" min="0" max="200" value="${Math.round(b.trust_pct)}">
       </label>
     </div>
-    <div class="lbl" role="radiogroup" aria-label="Skill">Skill<div class="skills">${skills}</div></div>
-    ${levelCap ? `<div class="lbl" role="group" aria-label="Skill level">Skill level<div class="chips">${skillLevels}</div></div>` : ''}
-    ${modules}
+    <div class="lbl" role="group" aria-label="Potential">Potential<div class="chips six">${potentials}</div></div>
+    ${stats}
     ${report && op.deals_damage ? talentList(report.talents, b) : ''}
     ${error ? `<p class="error">${esc(error)}</p>` : ''}
-    ${preview}
-    <div class="actions">
-      <button class="btn danger" type="button" id="remove">Remove</button>
-      <button class="btn primary" type="button" id="done">Done</button>
+    <button class="btn danger" type="button" id="remove">Remove from squad</button>
+    <div class="sheet-foot">
+      <span class="grow">${result}</span>
+      <button class="btn primary" type="button" data-close>Done</button>
     </div>`;
 }
 
@@ -787,12 +1037,20 @@ function talentCard(t, on) {
 }
 
 function wireBuild(box, op) {
-  const b = editing.build;
+  const { id, build: b } = editing;
   const update = (change) => () => {
+    const member = saved.squad.find((one) => one.id === id);
+    if (!member) return;
     change();
+    member.build = clone(b);
+    persist();
     renderBuild();
   };
-  for (const node of $$('[data-elite]', box)) node.onclick = update(() => setElite(op, b, Number(node.dataset.elite)));
+  for (const node of $$('button[data-elite]', box)) {
+    const elite = Number(node.dataset.elite);
+    // The one it has already would only put the level back to the highest.
+    if (elite !== b.elite) node.onclick = update(() => setElite(op, b, elite));
+  }
   for (const node of $$('[data-potential]', box)) node.onclick = update(() => (b.potential = Number(node.dataset.potential)));
   for (const node of $$('[data-skill]', box)) {
     node.onclick = update(() => {
@@ -829,21 +1087,28 @@ function wireBuild(box, op) {
     dropLockedModule(op, b);
   });
   $('#trust', box).onchange = update(() => (b.trust_pct = clampInt($('#trust', box).value, 0, 200)));
-  $('#done', box).onclick = () => {
-    saved.squad[editing.index].build = b;
-    persist();
-    history.back();
-    renderSquad();
-  };
   $('#remove', box).onclick = removeEditing;
+  wireClose();
 }
 
-function removeEditing() {
+async function removeEditing() {
   if (!editing) return;
-  saved.squad.splice(editing.index, 1);
+  const { id } = editing;
+  // A second tap before the sheet is gone does nothing.
+  editing = null;
+  const index = saved.squad.findIndex((member) => member.id === id);
+  if (index < 0) return;
+  const [gone] = saved.squad.splice(index, 1);
+  removed.set(id, gone);
   persist();
   history.back();
-  renderSquad();
+  const name = await operatorDetail(id).then((op) => op.name, () => 'Operator');
+  toast(`${name} removed`, 'Undo', () => {
+    if (saved.squad.some((member) => member.id === id)) return;
+    saved.squad.splice(index, 0, gone);
+    persist();
+    renderSquad();
+  });
 }
 
 // Skill levels: up to 4 at E0, 7 at E1, masteries (8-10) at E2.
@@ -880,6 +1145,163 @@ function setElite(op, b, elite) {
   dropLockedModule(op, b);
 }
 
+// ---------------------------------------------------------------- last battle
+
+// Takes in the newest numbers of a watch. Damage only grows in a battle: when
+// there's less of it, the numbers were started over, and what they were is
+// kept. Whom it was dealt to is noted while it is: another enemy may be
+// picked after the battle.
+function follow(watch, update) {
+  const before = watch.last?.battle.team_total_damage || 0;
+  const now = update.battle.team_total_damage;
+  if (now < before) keepResult(watch);
+  if (now !== before) watch.versus = versus();
+  watch.last = update;
+}
+
+// The numbers of a battle can still be looked at after it, and after live mode.
+function keepResult(watch) {
+  const { battle } = watch.last || {};
+  if (!battle || !(battle.team_total_damage > 0)) return;
+  saved.last = {
+    versus: watch.versus,
+    time: battle.game_time,
+    total: battle.team_total_damage,
+    operators: battle.operators
+      .filter((o) => o.total_damage > 0)
+      .map((o) => ({ id: o.id, name: o.name, total: o.total_damage, average: o.average_dps, skill: o.time_skill, bursts: o.bursts })),
+  };
+  persist();
+}
+
+function lastCard() {
+  const { last } = saved;
+  if (!last) return '';
+  return `<button class="card picked" id="last" type="button">
+      <span class="grow"><span class="name">Last battle</span><span class="sub">${esc(last.versus)} · ${clock(last.time)}</span></span>
+      <span class="value"><span class="num">${num(last.total)}</span><span class="sub">damage</span></span>
+      ${ICON_CHEVRON}
+    </button>`;
+}
+
+async function openLast() {
+  const { last } = saved;
+  if (!last) return;
+  const best = [...last.operators].sort((a, b) => b.total - a.total);
+  const sheet = openSheet(`
+    <div class="sheet-head">
+      <div class="grow"><h2>Last battle</h2><span class="faint small">${esc(last.versus)} · ${clock(last.time)}</span></div>
+      <button class="icon-btn" type="button" data-close aria-label="Close">${ICON_CLOSE}</button>
+    </div>
+    <p class="result"><span class="num">${num(last.total)}</span> <span class="muted">skill damage in all</span></p>
+    <ul class="rows live" id="last-rows"></ul>
+    <button class="btn danger" type="button" id="forget">Clear this result</button>`);
+  $('#forget', sheet).addEventListener('click', () => {
+    saved.last = null;
+    persist();
+    $('#last')?.remove();
+    history.back();
+  });
+  const rows = await Promise.all(
+    best.map(async (o) => {
+      let picture = '';
+      try {
+        picture = tile(await operatorDetail(o.id), 40, saved.squad.find((m) => m.id === o.id)?.build.elite || 0);
+      } catch (_) {
+        // The name is enough.
+      }
+      const how = o.bursts ? `${o.bursts} skill ${o.bursts === 1 ? 'use' : 'uses'}` : `Skill on for ${Math.round(o.skill)} s · ${num(o.average)} a second`;
+      return `<li><div class="row">
+        ${picture}
+        <span class="grow"><span class="name">${esc(o.name)}</span><span class="sub">${how}</span></span>
+        <span class="value"><span class="num">${num(o.total)}</span><span class="sub">${Math.round((o.total / last.total) * 100)}%</span></span>
+      </div><i class="share" style="width:${((o.total / best[0].total) * 100).toFixed(1)}%"></i></li>`;
+    }),
+  );
+  const list = $('#last-rows', sheet);
+  list.innerHTML = rows.join('');
+  fillAvatars(list);
+}
+
+// -------------------------------------------------------- panel over the game
+
+// How the panel looks. On the home screen as well as in live mode: whoever
+// doesn't want it has to be able to say so before the first start.
+function panelSettings() {
+  const choice = (name, label, options) => `<div class="lbl" role="group" aria-label="${label}">${label}
+        <div class="seg">${options.map(([value, text]) => `<button type="button" data-panel="${name}" data-value="${value}">${text}</button>`).join('')}</div>
+      </div>`;
+  return `<details class="fold" id="panel-box">
+      <summary><span class="grow">Panel over the game</span><span class="faint" id="panel-summary"></span>${ICON_CHEVRON}</summary>
+      <div class="stack">
+        ${choice('side', 'Where', [['left', 'Left'], ['right', 'Right'], ['off', 'Off']])}
+        ${choice('size', 'Size', Object.entries(SIZES))}
+        ${choice('only_skills', 'Who', [['false', 'Everyone placed'], ['true', 'Skills that are on']])}
+        ${
+          wholeScreen
+            ? '<p class="faint small">In the game, drag the panel by its top bar to move it, or tap the bar to fold it.</p>'
+            : `<label class="lbl">How far down<input type="range" id="panel-down" min="12" max="60" step="1" value="${Math.round(saved.panel.down * 100)}"></label>`
+        }
+        <p class="muted small" id="panel-allow" hidden>If the panel doesn't appear over the game, press Stop and start live again: the app asks Android to allow it then.</p>
+        <p class="error" id="panel-error" hidden></p>
+      </div>
+    </details>`;
+}
+
+function wirePanel() {
+  if (!$('#panel-box')) return;
+  for (const node of $$('[data-panel]')) {
+    node.addEventListener('click', () => {
+      const { panel: key, value } = node.dataset;
+      if (key === 'side') changePanel(value === 'off' ? { show: false } : { show: true, side: value });
+      else changePanel({ [key]: key === 'only_skills' ? value === 'true' : value });
+    });
+  }
+  $('#panel-down')?.addEventListener('input', (event) => changePanel({ down: Number(event.target.value) / 100 }));
+  markPanel();
+}
+
+function markPanel() {
+  const { panel } = saved;
+  const now = { side: panel.show ? panel.side : 'off', size: panel.size, only_skills: String(panel.only_skills) };
+  for (const node of $$('[data-panel]')) {
+    node.setAttribute('aria-pressed', String(node.dataset.value === now[node.dataset.panel]));
+    // Off: there's nothing else to choose.
+    if (node.dataset.panel !== 'side') node.disabled = !panel.show;
+  }
+  const down = $('#panel-down');
+  if (down) down.disabled = !panel.show;
+  $('#panel-summary').textContent = panel.show ? `${capitalize(panel.side)} · ${SIZES[panel.size]}` : 'Off';
+}
+
+let panelSent = Promise.resolve();
+
+async function changePanel(change) {
+  const wasShown = saved.panel.show;
+  saved.panel = { ...saved.panel, ...change };
+  persist();
+  markPanel();
+  if (!live) return;
+  // Android only asks to allow the panel when live mode starts.
+  const allow = $('#panel-allow');
+  if (allow && saved.panel.show !== wasShown) allow.hidden = !saved.panel.show || live.withPanel;
+  // One at a time, and only the newest: a slider asks many times a second.
+  const asked = saved.panel;
+  panelSent = panelSent.then(async () => {
+    if (asked !== saved.panel) return;
+    let problem = '';
+    try {
+      await invoke('live_panel', { panel: asked });
+    } catch (err) {
+      problem = String(err);
+    }
+    const error = $('#panel-error');
+    if (!error) return;
+    error.hidden = !problem;
+    error.textContent = problem;
+  });
+}
+
 // ----------------------------------------------------------------------- live
 
 // A game drawn smaller than this part of 1080 pixels tall has bars under
@@ -888,7 +1310,9 @@ const SMALL_GAME = 0.6;
 
 let canLive = false; // this device has live mode
 let wholeScreen = false; // it reads the whole screen, so there's no window to pick
-let live = null; // while a watch runs: { stops, rows, unseen, shown }
+// While a watch runs, or starts: { stops, rows, unseen, shown, last, versus,
+// pick (the enemy it began with), withPanel (it began with the panel on) }.
+let live = null;
 let liveNote = ''; // why the last watch ended, for the home screen
 
 const clock = (seconds) => {
@@ -940,19 +1364,15 @@ async function openWindows() {
 async function startLive(windowId) {
   // One start at a time: a second would begin a second watch.
   if (live) return;
-  const buttons = wholeScreen ? [$('#live')] : $$('#windows button');
-  const error = wholeScreen ? $('#live-note') : $('#windows-error');
-  for (const node of buttons) node.disabled = true;
-  if (error) error.hidden = true;
-  // Listening comes first, so nothing the watch says right away is missed.
-  liveNote = '';
-  const mine = { stops: [], rows: null, unseen: [], shown: false, last: null };
+  const mine = { stops: [], rows: null, unseen: [], shown: false, last: null, versus: versus(), pick: saved.enemy.pick, withPanel: saved.panel.show };
   live = mine;
+  startSays('');
+  // Listening comes first, so nothing the watch says right away is missed.
   try {
     mine.stops = await Promise.all([
       listen('live-update', (event) => {
         if (live !== mine) return;
-        mine.last = event.payload;
+        follow(mine, event.payload);
         if (mine.shown) renderLive(event.payload);
       }),
       // Sent only when the watch ends by itself: its window was closed, or
@@ -960,29 +1380,41 @@ async function startLive(windowId) {
       listen('live-stopped', (event) => {
         if (live === mine) leaveLive(event.payload.reason);
       }),
+      // The boss's form was tapped on the panel, or a new battle began.
+      listen('live-form', (event) => {
+        if (live === mine) formSwitched(event.payload);
+      }),
     ]);
-    const asked = { squad: squadFor(), enemy: currentEnemy() };
-    const started = await invoke('live_start', {
-      window: windowId,
-      ...asked,
-      panel: saved.panel,
-    });
+    const asked = { squad: squadFor(), enemy: liveEnemy() };
+    const { panel } = saved;
+    const started = await invoke('live_start', { window: windowId, ...asked, panel });
     if (live !== mine) return; // it ended while starting
     mine.unseen = started.unseen;
     // Only the window list is closed: another sheet opened meanwhile stays.
     if ($('#windows')) history.back();
     showLive();
     // Another enemy was picked while it was starting.
-    if (JSON.stringify(asked) !== JSON.stringify({ squad: squadFor(), enemy: currentEnemy() })) await tellEnemy();
+    if (JSON.stringify(asked) !== JSON.stringify({ squad: squadFor(), enemy: liveEnemy() })) await tellEnemy();
+    if (panel !== saved.panel) changePanel({});
   } catch (err) {
     for (const stop of mine.stops) stop();
-    if (live === mine) live = null;
-    for (const node of buttons) node.disabled = false;
-    if (error) {
-      error.hidden = false;
-      error.textContent = `Couldn't start: ${err}`;
-    }
+    if (live !== mine) return;
+    live = null;
+    startSays(`Couldn't start: ${err}`);
   }
+}
+
+// How a start is going: on the home screen, and in the window list while
+// that's open. The list can be closed before the answer comes.
+function startSays(problem) {
+  liveNote = problem;
+  for (const error of [$('#live-note'), $('#windows-error')]) {
+    if (!error) continue;
+    error.hidden = !problem;
+    error.textContent = problem;
+  }
+  for (const node of $$('#windows button')) node.disabled = Boolean(live);
+  markStart();
 }
 
 // The squad with its builds, as live mode takes it.
@@ -991,6 +1423,7 @@ function squadFor() {
 }
 
 function showLive() {
+  $('.toast')?.remove();
   const unseen = live.unseen.length
     ? `<p class="error">Not followed, because their picture couldn't be loaded: ${esc(live.unseen.join(', '))}. Check the connection and start again.</p>`
     : '';
@@ -999,45 +1432,38 @@ function showLive() {
       <h1>Live</h1>
       <span class="tag" id="live-state">Waiting</span>
     </header>
-    <section class="card totals" aria-label="The whole squad">
-      <div><span class="label">Squad DPS</span><span class="num" id="team-dps">0</span></div>
-      <div><span class="label">Damage</span><span class="num" id="team-total">0</span></div>
-      <div><span class="label">Game time</span><span class="num" id="live-clock">0:00</span></div>
-    </section>
-    <p class="muted small" id="live-hint" hidden></p>
-    <section class="section" aria-labelledby="live-squad-title">
-      <div class="section-head">
+    <div class="cols">
+      <div class="col">
+        <section class="card totals" aria-label="The whole squad">
+          <div class="now"><span class="label">Squad DPS</span><span class="num" id="team-dps">0</span></div>
+          <div><span class="label">Damage</span><span class="num" id="team-total">0</span></div>
+          <div><span class="label">Time</span><span class="num" id="live-clock">0:00</span></div>
+        </section>
+        <p class="hint" id="live-hint" hidden></p>
+        <p class="hint" id="live-small" hidden>The game is drawn small here, so skills may be missed. Make its window bigger if you can.</p>
+        <section class="section" aria-labelledby="enemy-title">
+          <h2 class="label" id="enemy-title">Enemy</h2>
+          <div id="picked"></div>
+          <p class="error" id="live-enemy-error" hidden></p>
+        </section>
+      </div>
+      <section class="section col main" aria-labelledby="live-squad-title">
         <h2 class="label" id="live-squad-title">Operators</h2>
-        <span class="faint small" id="live-versus">${versus()}</span>
+        <ul class="rows live" id="live-rows" aria-live="off"><li class="empty faint">Waiting for the first picture…</li></ul>
+        ${unseen}
+      </section>
+      <div class="col rest">
+        ${panelSettings()}
+        <p class="faint small" id="live-foot"></p>
       </div>
-      <ul class="rows live" id="live-rows" aria-live="off"><li class="empty faint small">Waiting for the first picture…</li></ul>
-      ${unseen}
-    </section>
-    <section class="section" aria-labelledby="enemy-title">
-      <h2 class="label" id="enemy-title">Enemy</h2>
-      <div id="picked"></div>
-      <p class="faint small">Changing it counts from then on. Damage counted before stays.</p>
-      <p class="error" id="live-enemy-error" hidden></p>
-    </section>
-    <section class="section" aria-labelledby="panel-title">
-      <h2 class="label" id="panel-title">Panel over the game</h2>
-      <div class="seg" id="panel-choice" role="group" aria-labelledby="panel-title">
-        <button type="button" data-panel="left">Left</button>
-        <button type="button" data-panel="right">Right</button>
-        <button type="button" data-panel="off">Off</button>
-      </div>
-      <p class="error" id="panel-error" hidden></p>
-    </section>
-    <div class="actions">
+    </div>
+    <div class="dock two">
       <button class="btn" id="new-battle" type="button">New battle</button>
       <button class="btn danger" id="stop-live" type="button">Stop</button>
-    </div>
-    <p class="faint small" id="live-foot"></p>
-    <p class="small note" id="live-small" hidden>The game is drawn small here, so skills may be missed. Make its window bigger if you can.</p>`;
-  for (const node of $$('[data-panel]')) node.addEventListener('click', () => choosePanel(node.dataset.panel));
-  markPanel();
+    </div>`;
+  wirePanel();
   renderPicked();
-  $('#new-battle').addEventListener('click', () => invoke('live_new_battle'));
+  wireNewBattle($('#new-battle'));
   $('#stop-live').addEventListener('click', async () => {
     const mine = live;
     $('#stop-live').disabled = true;
@@ -1051,25 +1477,23 @@ function showLive() {
   if (live.last) renderLive(live.last);
 }
 
-function markPanel() {
-  const chosen = saved.panel.show ? saved.panel.side : 'off';
-  for (const node of $$('[data-panel]')) node.setAttribute('aria-pressed', String(node.dataset.panel === chosen));
-}
-
-async function choosePanel(choice) {
-  saved.panel = choice === 'off' ? { ...saved.panel, show: false } : { show: true, side: choice };
-  persist();
-  markPanel();
-  const error = $('#panel-error');
-  try {
-    await invoke('live_panel', { panel: saved.panel });
-    if (error) error.hidden = true;
-  } catch (err) {
-    if (error) {
-      error.hidden = false;
-      error.textContent = String(err);
+// Starting over loses the numbers, so it takes a second tap when there are any.
+function wireNewBattle(button) {
+  let timer = 0;
+  const calm = () => {
+    clearTimeout(timer);
+    timer = 0;
+    button.textContent = 'New battle';
+  };
+  button.addEventListener('click', () => {
+    if (!timer && live?.last?.battle.team_total_damage > 0) {
+      button.textContent = 'Tap again to clear';
+      timer = setTimeout(calm, 3000);
+      return;
     }
-  }
+    calm();
+    invoke('live_new_battle');
+  });
 }
 
 // What the tag in the corner says for each thing the screen can show.
@@ -1111,6 +1535,7 @@ function renderLive(update) {
     live.rows = new Map();
     buildLiveRows(battle.operators);
   }
+  const best = Math.max(1, ...battle.operators.map((o) => o.total_damage));
   for (const o of battle.operators) {
     const row = live.rows.get(o.id);
     if (!row) continue;
@@ -1124,6 +1549,7 @@ function renderLive(update) {
     if (o.bursts) what += ` · ${o.bursts} skill ${o.bursts === 1 ? 'use' : 'uses'}`;
     row.state.textContent = what;
     row.total.textContent = `${num(o.total_damage)} damage`;
+    row.share.style.width = `${((o.total_damage / best) * 100).toFixed(1)}%`;
   }
 }
 
@@ -1145,7 +1571,7 @@ async function buildLiveRows(operators) {
         ${picture}
         <span class="grow"><span class="name">${esc(o.name)}</span><span class="sub" data-state>Not placed yet</span></span>
         <span class="value"><span class="num" data-dps>–</span><span class="sub" data-total>0 damage</span></span>
-      </div></li>`;
+      </div><i class="share"></i></li>`;
     }),
   );
   if (live !== mine || !list.isConnected) return;
@@ -1156,6 +1582,7 @@ async function buildLiveRows(operators) {
       dps: $('[data-dps]', node),
       state: $('[data-state]', node),
       total: $('[data-total]', node),
+      share: $('.share', node),
     });
   }
   fillAvatars(list);
@@ -1165,6 +1592,10 @@ async function buildLiveRows(operators) {
 function leaveLive(reason) {
   if (!live) return;
   for (const stop of live.stops) stop();
+  keepResult(live);
+  // The form was for that fight: the next one starts as this one did.
+  const { pick } = saved.enemy;
+  if (pick?.forms?.length) formSwitched(live.pick?.name === pick.name ? live.pick.form : 0);
   live = null;
   liveNote = reason ? `Live stopped: ${reason}.` : '';
   if ($('#windows')) history.back();

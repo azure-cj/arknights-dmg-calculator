@@ -105,7 +105,7 @@ class ScreenService : Service() {
             ?: throw IllegalStateException("screen sharing wasn't allowed")
         capture = Capture(asked.session, projection)
         capture?.open()
-        panel = Panel(this)
+        panel = Panel(this) { ScreenBridge.nextForm(asked.session) }
         main.post(tend)
     }
 
@@ -113,7 +113,7 @@ class ScreenService : Service() {
     private val tend = object : Runnable {
         override fun run() {
             val session = capture?.session ?: return
-            val shows = ScreenBridge.panel(session)
+            val shows = ScreenBridge.panel(session, panel?.room() ?: 1)
             if (shows == null) {
                 finish(tell = false)
                 return

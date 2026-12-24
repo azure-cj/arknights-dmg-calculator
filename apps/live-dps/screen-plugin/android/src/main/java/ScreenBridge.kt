@@ -11,8 +11,14 @@ object ScreenBridge {
     /** A picture of the screen: RGBA, rows `stride` bytes apart. */
     @JvmStatic external fun frame(session: Long, pixels: ByteBuffer, width: Int, height: Int, stride: Int)
 
-    /** What the panel should show, as JSON; null once the session is over. */
-    @JvmStatic external fun panel(session: Long): String?
+    /**
+     * What the panel should show, as JSON, with no more than `room` lines
+     * under its top bar; null once the session is over.
+     */
+    @JvmStatic external fun panel(session: Long, room: Int): String?
+
+    /** The boss's form was tapped on the panel: it's in its next one now. */
+    @JvmStatic external fun nextForm(session: Long)
 
     /** The system or the player turned the capture off. */
     @JvmStatic external fun ended(session: Long)
