@@ -28,7 +28,9 @@ import kotlin.math.abs
  *
  * The capture sees the panel too, so it keeps clear of the corner buttons and
  * the deploy bar, and has none of the colours the screen reader looks for
- * (the light blue of health bars above all).
+ * (the light blue of health bars above all). The Rust side is told where it
+ * is ([shape]): it sends only as many lines as keep it off the operators, and
+ * takes it away for a moment when it may be hiding one that was just placed.
  *
  * It's up to three windows: the picture of the panel, which no touch stops
  * at, and an empty one over each part that can be touched.
@@ -54,11 +56,44 @@ class Panel(private val context: Context, private val switchForm: () -> Unit) {
     private var scale = 1f
     private var hasForm = false
 
+    // Where its left edge really is on the screen, once it has been drawn: a
+    // notch can push it in from where it was asked to be.
+    private var leftEdge = -1
+
     /** How many lines fit under the top bar, for the Rust side to choose from. */
     fun room(): Int {
         val screen = screen()
         val space = (BOTTOM - TOP) * screen.heightPixels
         return PanelView.linesIn(space, screen.density, scale, hasForm)
+    }
+
+    /**
+     * Where the panel is and how it's built, in pixels of the screen, for
+     * `Shape` in `src-tauri/src/panel.rs`, in its order: the screen's width
+     * and height; the panel's left edge (-1 until it's known) and width; its
+     * top and height as drawn now (no height while it isn't); where its top
+     * was left, and the highest and lowest it reaches; and how tall the top
+     * bar, the space around the lines, a line and the boss's form are.
+     */
+    fun shape(): IntArray {
+        val screen = screen()
+        val at = IntArray(2)
+        var tall = 0
+        val now = view
+        if (now != null && now.isLaidOut && now.height > 0) {
+            now.getLocationOnScreen(at)
+            leftEdge = at[0]
+            tall = now.height
+        }
+        val sizes = PanelView.sizes(screen.density * scale, hasForm, folded)
+        return intArrayOf(
+            screen.widthPixels, screen.heightPixels,
+            leftEdge, sizes[0],
+            at[1], tall,
+            (down * screen.heightPixels).toInt(),
+            (TOP * screen.heightPixels).toInt(), (BOTTOM * screen.heightPixels).toInt(),
+            sizes[1], sizes[2], sizes[3], sizes[4]
+        )
     }
 
     /** Shows what the Rust side says (`Panel` in `src-tauri/src/panel.rs`). */
@@ -79,6 +114,7 @@ class Panel(private val context: Context, private val switchForm: () -> Unit) {
             right = !right
             inset = INSET
             down = DOWN
+            leftEdge = -1
             save()
         }
         try {
@@ -301,7 +337,7 @@ class Panel(private val context: Context, private val switchForm: () -> Unit) {
 
 /** Draws the panel: a top bar, a line for each operator, a note, the boss's form. */
 private class PanelView(context: Context) : View(context) {
-    private class Row(val name: String, val dps: String, val sum: String, val skill: Boolean, val off: Boolean)
+    private class Row(val name: String, val value: String, val skill: Boolean, val off: Boolean)
 
     private val density = resources.displayMetrics.density
     var scale = 1f
@@ -323,6 +359,7 @@ private class PanelView(context: Context) : View(context) {
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
 
     private var state = ""
+    private var warn = false
     private var team = ""
     private var note = ""
     private var form = ""
@@ -330,6 +367,7 @@ private class PanelView(context: Context) : View(context) {
 
     fun set(panel: JSONObject) {
         state = panel.getString("state")
+        warn = panel.getBoolean("warn")
         team = panel.getString("team")
         note = panel.getString("note")
         form = panel.getString("form")
@@ -338,10 +376,7 @@ private class PanelView(context: Context) : View(context) {
         val list = panel.getJSONArray("rows")
         rows = List(list.length()) { i ->
             val row = list.getJSONObject(i)
-            Row(
-                row.getString("name"), row.getString("dps"), row.getString("sum"),
-                row.getBoolean("skill"), row.getBoolean("off")
-            )
+            Row(row.getString("name"), row.getString("value"), row.getBoolean("skill"), row.getBoolean("off"))
         }
         invalidate()
     }
@@ -376,15 +411,20 @@ private class PanelView(context: Context) : View(context) {
         for (i in 0..5) {
             canvas.drawCircle(left + (1.5f + 5 * (i % 2)) * dp, (BAR / 2 + 5 * (i / 2 - 1)) * dp, 1.3f * dp, fill)
         }
-        words.textSize = 12 * dp
-        words.color = SOFT
-        canvas.drawText(state, left + 15 * dp, middle(BAR / 2 * dp, words), words)
-        numbers.textSize = 14 * dp
+        numbers.textSize = 13 * dp
         numbers.color = WHITE
         canvas.drawText(team, right, middle(BAR / 2 * dp, numbers), numbers)
+        // A warning that it hides an operator stands out, and is cut short
+        // before it runs into the number.
+        words.textSize = 11 * dp
+        words.color = if (warn) AMBER else SOFT
+        val from = left + 14 * dp
+        val upTo = right - (if (team.isEmpty()) 0f else numbers.measureText(team) + 6 * dp)
+        val said = TextUtils.ellipsize(state, words, upTo - from, TextUtils.TruncateAt.END).toString()
+        canvas.drawText(said, from, middle(BAR / 2 * dp, words), words)
         if (folded) return
 
-        numbers.textSize = 12 * dp
+        numbers.textSize = 11 * dp
         if (lines() > 0) line(canvas, BAR * dp)
         var y = (BAR + GAP + LINE / 2) * dp
         for (row in rows) {
@@ -393,14 +433,14 @@ private class PanelView(context: Context) : View(context) {
                 fill.color = AMBER
                 canvas.drawRoundRect(0f, y - 6 * dp, 3 * dp, y + 6 * dp, 1.5f * dp, 1.5f * dp, fill)
             }
+            // One number: damage a second while the skill is on, in the
+            // skill's colour, and the damage so far otherwise.
+            numbers.color = if (row.skill) AMBER else if (row.off) DIM else SOFT
+            canvas.drawText(row.value, right, middle(y, numbers), numbers)
             words.color = if (row.off) DIM else WHITE
-            val room = right - 100 * dp - left
+            val room = right - numbers.measureText(row.value) - 8 * dp - left
             val name = TextUtils.ellipsize(row.name, words, room, TextUtils.TruncateAt.END).toString()
             canvas.drawText(name, left, middle(y, words), words)
-            numbers.color = if (row.skill) AMBER else DIM
-            canvas.drawText(row.dps, right - 49 * dp, middle(y, numbers), numbers)
-            numbers.color = if (row.off) DIM else SOFT
-            canvas.drawText(row.sum, right, middle(y, numbers), numbers)
             y += LINE * dp
         }
         if (note.isNotEmpty()) {
@@ -413,7 +453,7 @@ private class PanelView(context: Context) : View(context) {
             line(canvas, top)
             val centre = top + FORM / 2 * dp
             words.color = WHITE
-            canvas.drawText(TextUtils.ellipsize(form, words, right - left - 52 * dp, TextUtils.TruncateAt.END).toString(), left, middle(centre, words), words)
+            canvas.drawText(TextUtils.ellipsize(form, words, right - left - 46 * dp, TextUtils.TruncateAt.END).toString(), left, middle(centre, words), words)
             words.color = AMBER
             words.textAlign = Paint.Align.RIGHT
             canvas.drawText("Switch", right, middle(centre, words), words)
@@ -430,13 +470,13 @@ private class PanelView(context: Context) : View(context) {
     private fun middle(y: Float, paint: Paint) = y - (paint.ascent() + paint.descent()) / 2
 
     companion object {
-        // Sizes in dp, at medium size.
-        private const val WIDE = 204f
-        private const val PAD = 9f
-        private const val BAR = 30f
-        private const val GAP = 4f
-        private const val LINE = 17f
-        private const val FORM = 32f
+        // Sizes in dp, at medium size: small, for what it hides of the game.
+        private const val WIDE = 164f
+        private const val PAD = 8f
+        private const val BAR = 28f
+        private const val GAP = 3f
+        private const val LINE = 15f
+        private const val FORM = 28f
 
         private const val BACK = 0xE6090C10.toInt()
         private const val LINES = 0x24FFFFFF
@@ -444,6 +484,20 @@ private class PanelView(context: Context) : View(context) {
         private const val SOFT = 0xFFB4B4B4.toInt()
         private const val DIM = 0xFF8C8C8C.toInt()
         private const val AMBER = 0xFFFFB547.toInt()
+
+        /**
+         * In pixels, with `dp` of them to a dp at the panel's size: how wide
+         * it is, and how tall its top bar, the space around its lines, one
+         * line and the boss's form are. Folded it has no lines, and so no
+         * form either.
+         */
+        fun sizes(dp: Float, form: Boolean, folded: Boolean): IntArray = intArrayOf(
+            (WIDE * dp).toInt(),
+            (BAR * dp).toInt(),
+            if (folded) 0 else (2 * GAP * dp).toInt(),
+            if (folded) 0 else (LINE * dp).toInt(),
+            if (form && !folded) (FORM * dp).toInt() else 0
+        )
 
         /** The lines that fit in `space` pixels, next to the top bar and maybe a form. */
         fun linesIn(space: Float, density: Float, scale: Float, form: Boolean): Int {

@@ -52,4 +52,4 @@ pub mod window {
 
 pub use picture::{Picture, PictureError};
 pub use source::{CaptureError, Grab, Place, Source, WindowInfo};
-pub use watch::{Control, Report, Screen, Update, Watch};
+pub use watch::{Bars, Control, Report, Screen, Update, Watch};

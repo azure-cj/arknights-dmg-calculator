@@ -4,7 +4,7 @@
 //! and PC apps load the result (a few MB of JSON) instead of ~50 MB of tables.
 
 use crate::stages::{EnemyData, Stage};
-use dps_core::{AttackProfile, Attributes, DamageType, ExtraHit, PhaseStats};
+use dps_core::{AttackProfile, Attributes, AuraWhen, DamageType, ExtraHit, PhaseStats, Reach, TeamEffect};
 use serde::{Deserialize, Serialize};
 
 /// Attack intervals never drop below this, however many interval reductions stack.
@@ -12,7 +12,7 @@ pub const MIN_INTERVAL: f64 = 0.05;
 
 /// The bundle format [`crate::convert()`] writes. Raised whenever a bundle's
 /// contents change, so apps know to convert the tables again.
-pub const FORMAT: u32 = 5;
+pub const FORMAT: u32 = 6;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GameData {
@@ -61,6 +61,17 @@ pub struct OperatorData {
     /// up while no skill is on. Taken as fully built up.
     #[serde(default)]
     pub charged_atk_pct: f64,
+    /// The groups the operator is in, by the game's ids: its class, branch,
+    /// position (`MELEE`, `RANGED`), rarity (`TIER_3`), nation, group and
+    /// team. A teammate's buff for a group reaches those in it.
+    #[serde(default)]
+    pub groups: Vec<String>,
+    /// What the class does for the operator's damage, where that's counted.
+    #[serde(default)]
+    pub class_trait: Option<TraitData>,
+    /// What the operator does for its teammates' damage.
+    #[serde(default)]
+    pub team: Vec<TeamData>,
     /// One entry per elite phase (E0, E1, E2).
     pub phases: Vec<PhaseStats>,
     /// Stat bonus gained at each potential from 2 to 6 (index 0 is potential 2).
@@ -75,6 +86,12 @@ pub struct OperatorData {
 }
 
 impl OperatorData {
+    /// What turns a situational class trait on: this number among a
+    /// build's `talents_on`, one past the last talent's.
+    pub fn trait_switch(&self) -> usize {
+        self.talents.len()
+    }
+
     /// The class name shown in game for [`OperatorData::profession`].
     pub fn class_name(&self) -> &str {
         match self.profession.as_str() {
@@ -156,6 +173,10 @@ pub struct SkillLevel {
     /// The operator doesn't attack while the skill is on.
     #[serde(default)]
     pub no_attack: bool,
+    /// The class trait isn't added: the skill's numbers hold it already, or
+    /// what the skill deals isn't the operator's own attack.
+    #[serde(default)]
+    pub trait_in: bool,
     /// Skill parameters that can change damage but aren't modeled. When this
     /// isn't empty, the skill's numbers are approximate.
     pub unhandled: Vec<String>,
@@ -193,21 +214,98 @@ impl SkillLevel {
     /// The hits of [`SkillLevel::extras`], for an operator that attacks like
     /// `skill` (what [`SkillLevel::apply`] gives) while the skill is on.
     pub fn extra_hits(&self, skill: &AttackProfile, targets: f64) -> Vec<ExtraHit> {
-        self.extras
-            .iter()
-            .map(|extra| ExtraHit {
-                profile: AttackProfile {
-                    damage_type: extra.damage_type.unwrap_or(skill.damage_type),
-                    atk_scale: extra.scale,
-                    hits_per_attack: extra.hits,
-                    targets: extra.max_targets.min(targets.max(1.0)),
-                    crit_chance: 0.0,
-                    ..skill.clone()
-                },
-                when: extra.when,
-            })
-            .collect()
+        extra_hits(&self.extras, skill, targets)
     }
+}
+
+/// The hits of `extras`, for an operator that attacks like `skill`.
+pub(crate) fn extra_hits(extras: &[ExtraEffect], skill: &AttackProfile, targets: f64) -> Vec<ExtraHit> {
+    extras
+        .iter()
+        .map(|extra| ExtraHit {
+            profile: AttackProfile {
+                damage_type: extra.damage_type.unwrap_or(skill.damage_type),
+                atk_scale: extra.scale,
+                hits_per_attack: extra.hits,
+                targets: extra.max_targets.min(targets.max(1.0)),
+                crit_chance: 0.0,
+                ..skill.clone()
+            },
+            when: extra.when,
+        })
+        .collect()
+}
+
+/// What an operator's class does for its damage: Hunters' 120% ATK with
+/// ammo, a Mech-Accord Caster's drone, Instructors' 120% ATK on enemies
+/// they don't block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TraitData {
+    /// The game's text for the class.
+    pub description: String,
+    pub effects: Effects,
+    /// Damage that comes with each attack besides the attack itself.
+    #[serde(default)]
+    pub extras: Vec<ExtraEffect>,
+    /// `Always`, or `Situational`: counted only when the player turns it on.
+    /// It's switched like one more talent, after the operator's last
+    /// ([`OperatorData::trait_switch`]).
+    pub when: TalentWhen,
+    /// For a situational one, what turning it on says: "The enemy isn't
+    /// blocked by this operator".
+    #[serde(default)]
+    pub asks: String,
+}
+
+/// One thing an operator does for its teammates' damage: a talent or a skill
+/// that gives them ATK or attack speed, or weakens the enemy for everyone.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TeamData {
+    /// The talent's or the skill's name.
+    pub name: String,
+    /// The skill it comes with, as an index into [`OperatorData::skills`]:
+    /// it counts only with that skill picked. `None` for a talent.
+    pub skill: Option<usize>,
+    pub when: AuraWhen,
+    pub reach: Reach,
+    /// The operator itself gets it too. Mostly not: what its own talents and
+    /// skills do for it is in its own numbers already.
+    #[serde(default)]
+    pub own: bool,
+    /// It depends on the fight in a way the player says: it counts only
+    /// while the talent of this name is switched on in the build.
+    #[serde(default)]
+    pub switch: bool,
+    /// A talent's versions in the game's order, of which the last unlocked
+    /// one counts. A skill's: one per skill level.
+    pub versions: Vec<TeamVersion>,
+    /// A skill of the operator's that makes a talent's effect stronger
+    /// while it's on.
+    #[serde(default)]
+    pub boost: Option<TeamBoost>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TeamVersion {
+    #[serde(default)]
+    pub unlock_elite: u8,
+    #[serde(default)]
+    pub unlock_level: u32,
+    /// Lowest potential (1 to 6) with this version.
+    #[serde(default)]
+    pub potential: u8,
+    pub effect: TeamEffect,
+    /// Inspiration, as a part of the operator's own ATK.
+    #[serde(default)]
+    pub inspire_of_atk: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TeamBoost {
+    /// Index into [`OperatorData::skills`].
+    pub skill: usize,
+    /// How many times as strong, at each level of that skill.
+    pub by: Vec<f64>,
 }
 
 /// Changes to how an operator attacks, read from a skill's or talent's

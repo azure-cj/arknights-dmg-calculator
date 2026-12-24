@@ -540,3 +540,35 @@ button.talent[aria-checked="true"] { border-color: var(--accent); background: va
   .totals > div { gap: 0; }
   .totals .now .num { font-size: 24px; }
 }
+
+/* A build nobody has set yet: said on the operator's row, and next to the
+   start, quietly. */
+.row .sub.flagged { display: flex; align-items: center; gap: 6px; }
+.row .sub.flagged > :last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.unset { flex: none; padding: 1px 7px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: rgba(255, 181, 71, 0.12); color: #ffc872; }
+.nudge { display: flex; align-items: center; gap: 12px; padding: 6px 6px 6px 14px; border-radius: 12px; background: rgba(255, 181, 71, 0.08); color: #ffc872; font-size: 13px; }
+.nudge p { flex: 1; min-width: 0; }
+.nudge .btn { flex: none; height: 40px; min-width: 0; padding: 0 14px; border-color: rgba(255, 181, 71, 0.4); font-size: 14px; }
+
+/* Builds asked for one after another. */
+#build-title:focus { outline: none; }
+.sheet-head .step { font-weight: 500; color: var(--faint); white-space: nowrap; }
+.text-btn { flex: none; height: 44px; padding: 0 10px; border: 0; border-radius: 10px; background: transparent; color: var(--muted); font-size: 14px; font-weight: 600; }
+.text-btn:hover { background: rgba(255, 255, 255, 0.06); color: var(--text); }
+.sheet-foot.walk .btn { min-width: 0; }
+.sheet-foot.walk .btn.primary { min-width: 112px; }
+/* On a phone held upright the two choices get a row to themselves. */
+@media (max-width: 440px) {
+  .sheet-foot.walk { flex-wrap: wrap; row-gap: 8px; }
+  .sheet-foot.walk .grow { flex-basis: 100%; flex-direction: row; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .sheet-foot.walk .btn.primary { flex: 1; }
+}
+/* The line about them takes the place of the one under the start, and is
+   kept to its first half where there's little room. */
+.dock.nudged #ready { display: none; }
+@media (min-width: 700px) {
+  .dock .nudge { order: 1; max-width: 560px; }
+}
+@media (max-width: 440px), (max-height: 480px) {
+  .nudge .more { display: none; }
+}

@@ -109,6 +109,16 @@ pub struct Character {
     pub sub_profession_id: Option<String>,
     #[serde(default)]
     pub is_not_obtainable: bool,
+    /// `MELEE` or `RANGED`.
+    #[serde(default, deserialize_with = "opt_text")]
+    pub position: Option<String>,
+    /// Where the operator belongs: a nation, a group in it, a team.
+    #[serde(default, deserialize_with = "opt_text")]
+    pub nation_id: Option<String>,
+    #[serde(default, deserialize_with = "opt_text")]
+    pub group_id: Option<String>,
+    #[serde(default, deserialize_with = "opt_text")]
+    pub team_id: Option<String>,
     /// The class trait, with its numbers.
     #[serde(default, rename = "trait")]
     pub class_trait: Option<Talent>,

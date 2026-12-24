@@ -1,7 +1,7 @@
 //! The numbers the screens show for one operator and build. Mirrors what
 //! `akdata show` prints.
 
-use dps_core::{DamageType, Enemy, HitWhen, OperatorSetup};
+use dps_core::{Aura, AuraWhen, DamageType, Enemy, HitWhen, OperatorSetup, Reach};
 use dps_data::{BuildChoice, OperatorData, SkillKind, SkillLevel, SpRecovery, TalentUpgrade, TalentWhen};
 use serde::Serialize;
 
@@ -98,8 +98,11 @@ pub struct Report {
     pub normal_approx: bool,
     /// One row per skill, in game order.
     pub skills: Vec<SkillRow>,
-    /// One row per talent that can change damage, in game order.
+    /// One row per talent that can change damage, in game order, and one
+    /// for the class trait where that's counted.
     pub talents: Vec<TalentRow>,
+    /// What this build does for its teammates' damage in live mode.
+    pub team: Vec<TeamRow>,
     /// What the squad list shows for this build.
     pub headline: Headline,
 }
@@ -182,8 +185,89 @@ pub fn compute(op: &OperatorData, c: &BuildChoice, enemy: &Enemy) -> Result<Repo
         normal_approx,
         skills,
         talents: talent_rows(op, c),
+        team: setup.auras.iter().map(team_row).collect(),
         headline,
     })
+}
+
+/// One thing a build does for its teammates, in words.
+#[derive(Serialize)]
+pub struct TeamRow {
+    /// The talent or skill it comes from.
+    pub name: String,
+    /// "On the field", "During the skill" or "All battle".
+    pub when: &'static str,
+    /// "Casters: ATK +16%".
+    pub text: String,
+}
+
+fn team_row(aura: &Aura) -> TeamRow {
+    let e = &aura.effect;
+    let pct = |part: f64| format!("{}%", short(part * 100.0));
+    let mut parts: Vec<String> = Vec::new();
+    let mut add = |on: bool, text: String| {
+        if on {
+            parts.push(text);
+        }
+    };
+    add(e.atk_pct > 0.0, format!("ATK +{}", pct(e.atk_pct)));
+    add(e.inspire > 0.0, format!("ATK +{} (Inspiration)", e.inspire.round()));
+    add(e.aspd > 0.0, format!("attack speed +{}", short(e.aspd)));
+    add(e.fragile > 0.0, format!("takes {} more damage", pct(e.fragile)));
+    add(e.physical_taken > 0.0, format!("takes {} more Physical damage", pct(e.physical_taken)));
+    add(e.arts_taken > 0.0, format!("takes {} more Arts damage", pct(e.arts_taken)));
+    add(e.def_pct > 0.0, format!("DEF -{}", pct(e.def_pct)));
+    add(e.def_flat > 0.0, format!("DEF -{}", short(e.def_flat)));
+    add(e.res_pct > 0.0, format!("RES -{}", pct(e.res_pct)));
+    add(e.res_flat > 0.0, format!("RES -{}", short(e.res_flat)));
+    let who = match &aura.reach {
+        Reach::Allies => "Allies".to_owned(),
+        Reach::Enemy => "The enemy".to_owned(),
+        Reach::Group(group) => group_name(group),
+    };
+    let when = match aura.when {
+        AuraWhen::Squad => "All battle",
+        AuraWhen::Field => "On the field",
+        AuraWhen::Skill => "During the skill",
+    };
+    TeamRow { name: aura.name.clone(), when, text: format!("{who}: {}", parts.join(", ")) }
+}
+
+/// A group's name for the player, from the game's id for it.
+fn group_name(group: &str) -> String {
+    let known = match group {
+        "PIONEER" => "Vanguards",
+        "WARRIOR" => "Guards",
+        "TANK" => "Defenders",
+        "SNIPER" => "Snipers",
+        "CASTER" => "Casters",
+        "MEDIC" => "Medics",
+        "SUPPORT" => "Supporters",
+        "SPECIAL" => "Specialists",
+        "MELEE" => "Melee operators",
+        "RANGED" => "Ranged operators",
+        "ammo" => "Operators with an ammo skill",
+        "abyssal" => "Abyssal Hunters",
+        "student" => "Ursus Student Self-Governing Group",
+        "rhodes" => "Rhodes Island operators",
+        "minos" => "Minos operators",
+        "sargon" => "Sargon operators",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.to_owned();
+    }
+    match group.strip_prefix("TIER_") {
+        Some(stars) => format!("{stars}-star operators"),
+        None => {
+            // A faction's id is its name without the capital.
+            let mut name = group.to_owned();
+            if let Some(first) = name.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            format!("{name} operators")
+        }
+    }
 }
 
 /// Which numbers a counted talent makes approximate, because some of its
@@ -204,10 +288,28 @@ fn talent_gaps(op: &OperatorData, c: &BuildChoice) -> TalentGaps {
     gaps
 }
 
+/// The class trait as one more row after the talents, where it's counted:
+/// a situational one is switched like a situational talent.
+fn trait_row(op: &OperatorData, c: &BuildChoice) -> Option<TalentRow> {
+    let class = op.class_trait.as_ref()?;
+    let asks = if class.asks.is_empty() { String::new() } else { format!("Turn on when: {}. ", class.asks.to_lowercase()) };
+    // Some skills' numbers hold the trait already, or aren't the operator's own attack.
+    let apart = op.chosen_skill(c).ok().flatten().is_some_and(|(_, level)| level.trait_in);
+    let apart = if apart && !class.asks.is_empty() { "It doesn't change the chosen skill's number. " } else { "" };
+    Some(TalentRow {
+        index: op.trait_switch(),
+        name: "Class trait".to_owned(),
+        description: format!("{asks}{apart}{}", class.description),
+        when: when_name(class.when),
+        counted: op.counted_trait(c).is_some() && op.deals_damage,
+        modeled: "full",
+        unlock: String::new(),
+    })
+}
+
 fn talent_rows(op: &OperatorData, c: &BuildChoice) -> Vec<TalentRow> {
-    op.talents
-        .iter()
-        .enumerate()
+    let talents = op.talents.iter().enumerate();
+    talents
         .filter_map(|(index, talent)| {
             let unlocked = talent.upgrade_for(c.elite, c.level, c.potential);
             let shown = unlocked.or(talent.upgrades.first())?;
@@ -234,6 +336,7 @@ fn talent_rows(op: &OperatorData, c: &BuildChoice) -> Vec<TalentRow> {
                 unlock,
             })
         })
+        .chain(trait_row(op, c))
         .collect()
 }
 
@@ -418,6 +521,23 @@ mod tests {
         assert_eq!(unlock_text(&upgrade(2, 1, 1)), "E2");
         assert_eq!(unlock_text(&upgrade(1, 30, 1)), "E1 Lv30");
         assert_eq!(unlock_text(&upgrade(2, 1, 5)), "E2 · potential 5");
+    }
+
+    #[test]
+    fn what_a_build_gives_the_team_reads_simply() {
+        use dps_core::TeamEffect;
+        let row = |when, reach, effect| team_row(&Aura { name: "Song".into(), when, reach, own: false, effect });
+        let casters = row(AuraWhen::Field, Reach::Group("CASTER".into()), TeamEffect { atk_pct: 0.16, aspd: 8.0, ..TeamEffect::default() });
+        assert_eq!((casters.name.as_str(), casters.when, casters.text.as_str()), ("Song", "On the field", "Casters: ATK +16%, attack speed +8"));
+        let inspired = row(AuraWhen::Skill, Reach::Allies, TeamEffect { inspire: 629.6, ..TeamEffect::default() });
+        assert_eq!((inspired.when, inspired.text.as_str()), ("During the skill", "Allies: ATK +630 (Inspiration)"));
+        let weak = TeamEffect { fragile: 0.23, arts_taken: 0.55, def_pct: 0.6, def_flat: 300.0, res_pct: 0.44, res_flat: 20.0, ..TeamEffect::default() };
+        let enemy = row(AuraWhen::Squad, Reach::Enemy, weak);
+        assert_eq!(enemy.when, "All battle");
+        assert_eq!(enemy.text, "The enemy: takes 23% more damage, takes 55% more Arts damage, DEF -60%, DEF -300, RES -44%, RES -20");
+        assert_eq!(group_name("TIER_3"), "3-star operators");
+        assert_eq!(group_name("abyssal"), "Abyssal Hunters");
+        assert_eq!(group_name("laterano"), "Laterano operators");
     }
 
     #[test]

@@ -113,7 +113,7 @@ class ScreenService : Service() {
     private val tend = object : Runnable {
         override fun run() {
             val session = capture?.session ?: return
-            val shows = ScreenBridge.panel(session, panel?.room() ?: 1)
+            val shows = ScreenBridge.panel(session, panel?.room() ?: 1, panel?.shape() ?: IntArray(0))
             if (shows == null) {
                 finish(tell = false)
                 return

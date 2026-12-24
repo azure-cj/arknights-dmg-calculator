@@ -30,6 +30,14 @@ pub trait Source {
     fn place(&self) -> Option<Place> {
         None
     }
+
+    /// Where something of this app's own lies over the pictures (the panel
+    /// over the game on a phone, which the capture sees too): left, top,
+    /// right and bottom, in parts of their width and height. What's under
+    /// it can't be read.
+    fn cover(&self) -> Option<[f64; 4]> {
+        None
+    }
 }
 
 /// Where the game's picture is on the screen, in the screen's own pixels.

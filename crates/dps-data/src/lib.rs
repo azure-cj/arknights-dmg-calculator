@@ -23,6 +23,7 @@ pub mod images;
 pub mod model;
 pub mod raw;
 mod setup;
+mod team;
 pub mod stages;
 mod text;
 
@@ -30,8 +31,9 @@ pub use convert::{convert, load_bundle, LoadError, Tables, TABLES};
 pub use images::{ImageIndex, ImageKind, OperatorImages};
 pub use model::{
     Effects, ExtraEffect, ExtraWhen, GameData, ModuleData, OperatorData, SkillData, SkillKind, SkillLevel, SpRecovery, TalentData,
-    TalentUpgrade, TalentWhen, FORMAT,
+    TalentUpgrade, TalentWhen, TeamBoost, TeamData, TeamVersion, TraitData, FORMAT,
 };
+pub use team::listed as team_listed;
 pub use setup::{BuildChoice, BuildError, ModuleChoice};
 pub use forms::EnemyForm;
 pub use stages::{level_url, EnemyData, EnemyRank, EnemyStats, Stage, StageEnemy};

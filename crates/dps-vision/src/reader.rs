@@ -138,10 +138,11 @@ impl Reader {
             let skills = self.skills.update(&bars, &changes, self.deploys.in_bar(), scale);
             let op = |m: usize| self.squad.id(m).to_string();
             events.extend(changes.iter().map(|change| change.event(&self.squad)));
-            events.extend(moved.iter().map(|&(SkillChange::Started(m) | SkillChange::Ended(m))| BattleEvent::SkillLost { op: op(m) }));
-            events.extend(skills.iter().map(|&skill| match skill {
+            events.extend(moved.iter().chain(&skills).map(|&skill| match skill {
                 SkillChange::Started(m) => BattleEvent::SkillStarted { op: op(m) },
                 SkillChange::Ended(m) => BattleEvent::SkillEnded { op: op(m) },
+                SkillChange::Lost(m) => BattleEvent::SkillLost { op: op(m) },
+                SkillChange::Found(m) => BattleEvent::SkillFound { op: op(m) },
             }));
             self.bar = Some(bar);
         }
@@ -181,6 +182,32 @@ impl Reader {
     /// operators decides.
     pub fn skill_changing(&self) -> bool {
         self.skills.changing()
+    }
+
+    /// Tells where the app's own panel is in the picture, if it shows:
+    /// what's under it can't be read.
+    pub fn cover(&mut self, cover: Option<Rect>) {
+        self.skills.cover(cover);
+    }
+
+    /// An operator was placed a moment ago and its bars still haven't
+    /// shown: the panel should go until they're found, in case they're
+    /// under it.
+    pub fn looking(&self) -> bool {
+        self.skills.looking()
+    }
+
+    /// Squad members on the field whose skills can't be seen, by index:
+    /// their bars were never found (they'd have to be placed again), or are
+    /// under the panel now.
+    pub fn unseen(&self) -> impl Iterator<Item = usize> + '_ {
+        self.skills.unseen()
+    }
+
+    /// The followed members, each with the room its bars take up in the
+    /// frame.
+    pub fn places(&self) -> impl Iterator<Item = (usize, Rect)> + '_ {
+        self.skills.places()
     }
 
     /// How many of the followed members' bars showed when the operators
@@ -438,6 +465,7 @@ mod tests {
                 BattleEvent::SkillStarted { op } => Some(format!("skill on {op}")),
                 BattleEvent::SkillEnded { op } => Some(format!("skill off {op}")),
                 BattleEvent::SkillLost { op } => Some(format!("skill lost {op}")),
+                BattleEvent::SkillFound { op } => Some(format!("skill found {op}")),
                 _ => None,
             })
             .collect();

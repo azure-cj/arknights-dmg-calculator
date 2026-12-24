@@ -15,6 +15,8 @@ const DEFAULT_ENEMY = { def: 300, res: 20, targets: 1, pick: null };
 // The panel over the game in live mode: shown or not, at which edge, how big,
 // with everyone or only the skills that are on, and (on PC) how far down.
 const DEFAULT_PANEL = { show: true, side: 'left', size: 'medium', only_skills: false, down: 0.16 };
+// How many builds of operators no longer in the squad are remembered.
+const KEPT_MOST = 60;
 const SIZES = { small: 'Small', medium: 'Medium', large: 'Large' };
 const CLASSES = ['Vanguard', 'Guard', 'Defender', 'Sniper', 'Caster', 'Medic', 'Supporter', 'Specialist'];
 const RARITY_COLOR = { 6: '#F2A33A', 5: '#E8C547', 4: '#B79CFF', 3: '#4CC3FF', 2: '#9FD27A', 1: '#AEB6C2' };
@@ -62,13 +64,20 @@ function loadSaved() {
       // Older versions let the same operator in twice, which the game doesn't.
       const squad = value.squad.filter((member, i, all) => all.findIndex((other) => other.id === member.id) === i);
       // `last` is the last battle's result, `told` whether the first start
-      // was explained.
-      return { squad, enemy: { ...DEFAULT_ENEMY, ...value.enemy }, panel, last: value.last || null, told: Boolean(value.told) };
+      // was explained, `kept` the builds of operators taken out of the squad.
+      return { squad, enemy: { ...DEFAULT_ENEMY, ...value.enemy }, panel, last: value.last || null, told: Boolean(value.told), kept: keptBuilds(value.kept) };
     }
   } catch (_) {
     // First run, or storage isn't readable.
   }
-  return { squad: [], enemy: { ...DEFAULT_ENEMY }, panel: { ...DEFAULT_PANEL }, last: null, told: false };
+  return { squad: [], enemy: { ...DEFAULT_ENEMY }, panel: { ...DEFAULT_PANEL }, last: null, told: false, kept: [] };
+}
+
+// The builds of operators that were taken out of the squad, newest last:
+// one that comes back is as the player had set it. Only so many are kept.
+function keptBuilds(list) {
+  if (!Array.isArray(list)) return [];
+  return list.filter((one) => one && typeof one.id === 'string' && one.build).slice(-KEPT_MOST);
 }
 
 function persist() {
@@ -197,7 +206,13 @@ function fillAvatars(root) {
 // --------------------------------------------------------------------- sheets
 
 const layer = $('#sheet-layer');
-let editing = null; // { id, build } while the build sheet is open
+// While the build sheet is open: { id, build, ask (the build was never set,
+// so the sheet asks for it), fresh (it isn't drawn yet) }.
+let editing = null;
+// While builds are asked for one after another: { ids, at }.
+let tour = null;
+// Who was in the squad when the list of operators was opened.
+let squadBefore = null;
 let openedFrom = null; // what had the focus before the sheet
 
 function openSheet(html) {
@@ -269,9 +284,15 @@ window.addEventListener('popstate', () => {
   $('#app').inert = false;
   document.documentElement.classList.remove('sheet-open');
   editing = null;
+  const asked = Boolean(tour);
+  tour = null;
   // Whatever was changed in it is saved already.
   renderSquad();
   if (openedFrom?.isConnected) openedFrom.focus({ preventScroll: true });
+  // The button that asked for the builds is gone once they're all set.
+  if (asked && document.activeElement === document.body) $('#live')?.focus({ preventScroll: true });
+  // The list of operators was closed: the builds of the new ones come next.
+  startTour(newlyAdded());
 });
 
 window.addEventListener('keydown', (event) => {
@@ -332,6 +353,7 @@ async function downloadData() {
   });
   try {
     await invoke('download_data');
+    await settleBuilds();
     showHome();
   } catch (err) {
     button.disabled = false;
@@ -374,13 +396,14 @@ function showHome() {
           <span class="faint small" id="squad-count"></span>
         </div>
         <ul class="rows" id="squad"></ul>
+        ${canLive ? '' : unsetNote()}
         <button class="btn dashed" id="add" type="button">${ICON_PLUS} Add operators</button>
       </section>
       <div class="col rest">
         ${canLive ? panelSettings() : ''}
         <details class="fold">
           <summary><span class="grow">What the numbers count</span>${ICON_CHEVRON}</summary>
-          <p class="faint small">Damage while a skill is on, worked out from the game's data. Talents that depend on the fight count only when you switch them on in an operator's build. Not counted yet: class traits, module effects beyond stats, and buffs from teammates.</p>
+          <p class="faint small">Damage while a skill is on, worked out from the game's data for the build you set. Talents and class traits that depend on the fight count only when you switch them on in an operator's build. The best-known buffs from teammates count as if everyone is in range. Not counted yet: module effects beyond stats, and the less common team buffs. It stays an estimate: the game shows no damage numbers to read.</p>
         </details>
       </div>
     </div>
@@ -388,6 +411,7 @@ function showHome() {
       canLive
         ? `<div class="dock">
       <p class="error" id="live-note"${liveNote ? '' : ' hidden'}>${esc(liveNote)}</p>
+      ${unsetNote()}
       <button class="btn primary" id="live" type="button">Start live</button>
       <p class="faint small" id="ready"></p>
     </div>`
@@ -408,7 +432,29 @@ function showHome() {
   $('#last')?.addEventListener('click', openLast);
   $('#add').addEventListener('click', openSearch);
   $('#live')?.addEventListener('click', nextStep);
+  $('#set-builds').addEventListener('click', () => startTour(saved.squad.filter(unset).map((member) => member.id)));
   renderSquad();
+}
+
+// Said next to the start while operators are counted with a build nobody
+// set: what that means for the numbers, and the way to set them.
+function unsetNote() {
+  return `<div class="nudge" id="unset-note" hidden>
+      <p id="unset-text"></p>
+      <button class="btn" id="set-builds" type="button">Set builds</button>
+    </div>`;
+}
+
+function markUnset() {
+  const note = $('#unset-note');
+  if (!note) return;
+  const count = saved.squad.filter(unset).length;
+  note.hidden = !count;
+  note.parentElement.classList.toggle('nudged', count > 0);
+  if (!count) return;
+  const one = count === 1;
+  $('#unset-text').innerHTML = `${count} ${one ? 'operator is' : 'operators are'} counted as fully raised. <span class="more">Set ${one ? 'its build' : 'their builds'} for closer numbers.</span>`;
+  $('#set-builds').textContent = one ? 'Set build' : 'Set builds';
 }
 
 // The button at the bottom always does what comes next.
@@ -509,8 +555,9 @@ async function renderSquad() {
   // With nobody in the squad, the button at the bottom is the one that adds.
   $('#add').hidden = canLive && !count;
   markStart();
+  markUnset();
   if (!count) {
-    list.innerHTML = '<li class="empty faint">No operators yet. Each one you add starts fully upgraded, and you can set your own build after.</li>';
+    list.innerHTML = '<li class="empty faint">No operators yet. Add the ones you bring, then set each one\'s build: the numbers are only right for your own.</li>';
     return;
   }
   const rows = await Promise.all(saved.squad.map(squadRow));
@@ -541,9 +588,13 @@ async function squadRow(member) {
     const h = report.headline;
     const value = h.value == null ? h.label : `${h.approx ? '~' : ''}${num(h.value)}`;
     const unit = h.value == null ? 'not counted' : `${h.label}${h.approx ? ', approx.' : ''}`;
+    // A build nobody set is said to be one, in place of the class.
+    const summary = unset(member)
+      ? `<span class="sub flagged"><span class="unset">Build not set</span><span>${esc(buildSummary(op, member.build, false))}</span></span>`
+      : `<span class="sub">${esc(buildSummary(op, member.build))}</span>`;
     return `<li><button class="row" type="button" data-member="${esc(member.id)}">
         ${tile(op, 40, member.build.elite)}
-        <span class="grow"><span class="name">${esc(op.name)}</span><span class="sub">${esc(buildSummary(op, member.build))}</span></span>
+        <span class="grow"><span class="name">${esc(op.name)}</span>${summary}</span>
         <span class="value"><span class="num">${esc(value)}</span><span class="sub">${esc(unit)}</span></span>
         ${ICON_CHEVRON}
       </button></li>`;
@@ -555,20 +606,105 @@ async function squadRow(member) {
   }
 }
 
-function buildSummary(op, b) {
-  const parts = [op.class, `E${b.elite} ${b.level}`];
+function buildSummary(op, b, withClass = true) {
+  const parts = [`E${b.elite} ${b.level}`];
+  if (withClass) parts.unshift(op.class);
   if (b.skill != null && op.skills[b.skill]) parts.push(`S${b.skill + 1} ${skillLevelName(b.skill_level)}`);
   if (b.module && op.modules[b.module.index]) parts.push(`${op.modules[b.module.index].type_name} ${b.module.level}`);
   return parts.join(' · ');
 }
 
+// ------------------------------------------------------- builds set, or not
+
+// Every operator starts fully raised, which few are: the numbers are only
+// right once the player has set the build. `confirmed` on a squad member says
+// whether they did.
+const unset = (member) => member.confirmed === false;
+
+// Whether two builds are the same, but for the number of targets (which is
+// the enemy's to say).
+function sameBuild(a, b) {
+  const module = (m) => (m ? `${m.index}:${m.level}` : '');
+  return (
+    ['elite', 'level', 'potential', 'skill', 'skill_level'].every((key) => (a[key] ?? null) === (b[key] ?? null)) &&
+    Math.round(a.trust_pct) === Math.round(b.trust_pct) &&
+    module(a.module) === module(b.module) &&
+    String(a.talents_on || []) === String(b.talents_on || [])
+  );
+}
+
+// A squad saved before builds were asked for says nothing about them: a
+// build that was changed from the fully raised start is the player's own,
+// one that wasn't is not.
+async function settleBuilds() {
+  const open = saved.squad.filter((member) => typeof member.confirmed !== 'boolean');
+  if (!open.length) return;
+  await Promise.all(
+    open.map(async (member) => {
+      try {
+        const start = await invoke('default_build', { id: member.id });
+        if (typeof member.confirmed !== 'boolean') member.confirmed = !sameBuild(member.build, start);
+      } catch (_) {
+        // Not in the game data any more: its row says so.
+      }
+    }),
+  );
+  persist();
+}
+
+function confirmBuild(id) {
+  const member = saved.squad.find((one) => one.id === id);
+  if (!member || member.confirmed === true) return;
+  member.confirmed = true;
+  persist();
+}
+
+// An operator taken out of the squad: a build the player set is remembered
+// for when it comes back.
+function keepBuild(member) {
+  if (unset(member)) return;
+  saved.kept = [...saved.kept.filter((one) => one.id !== member.id), { id: member.id, build: member.build }].slice(-KEPT_MOST);
+}
+
+const dropKept = (id) => (saved.kept = saved.kept.filter((one) => one.id !== id));
+
+// The operators added since the list of them was opened whose build isn't
+// set: one that came back with its build isn't asked again.
+function newlyAdded() {
+  const before = squadBefore;
+  squadBefore = null;
+  if (!before) return [];
+  return saved.squad.filter((member) => !before.has(member.id) && unset(member)).map((member) => member.id);
+}
+
+// Asks for the builds of these operators, one after another.
+function startTour(ids) {
+  const list = ids.filter((id) => saved.squad.some((member) => member.id === id));
+  if (!list.length) return;
+  tour = { ids: list, at: 0 };
+  openBuild(list[0]);
+}
+
+// On to the next build, or out after the last.
+function tourNext() {
+  if (!tour) return;
+  let member;
+  do {
+    tour.at += 1;
+    member = saved.squad.find((one) => one.id === tour.ids[tour.at]);
+  } while (!member && tour.at < tour.ids.length);
+  if (!member) {
+    history.back();
+    return;
+  }
+  editing = { id: member.id, build: clone(member.build), ask: true, fresh: true };
+  renderBuild();
+}
+
 // --------------------------------------------------------------------- search
 
-// Operators taken out of the squad since the app opened, with their builds:
-// put back, they are as they were.
-const removed = new Map();
-
 function openSearch() {
+  squadBefore = new Set(saved.squad.map((member) => member.id));
   const sheet = openSheet(`
     <div class="sheet-head">
       <h2 class="grow">Add operators</h2>
@@ -582,7 +718,7 @@ function openSearch() {
     <ul class="rows" id="results"></ul>
     <div class="sheet-foot">
       <span class="grow muted small" id="added"></span>
-      <button class="btn primary" type="button" data-close>Done</button>
+      <button class="btn primary" type="button" id="add-done" data-close>Done</button>
     </div>`);
   sheet.classList.add('tall');
   const input = $('#query', sheet);
@@ -641,6 +777,9 @@ function markAdded() {
   if (!added) return;
   const inSquad = new Set(saved.squad.map((member) => member.id));
   added.textContent = inSquad.size ? `${inSquad.size} in your squad` : 'Tap to add';
+  // The builds of the new ones are asked for next.
+  const next = saved.squad.some((member) => squadBefore && !squadBefore.has(member.id) && unset(member));
+  $('#add-done').textContent = next ? 'Next' : 'Done';
   for (const node of $$('#results [data-id]')) {
     const on = inSquad.has(node.dataset.id);
     if (node.getAttribute('aria-pressed') === String(on)) continue;
@@ -656,14 +795,17 @@ async function toggleOperator(id) {
   if (error) error.hidden = true;
   const at = saved.squad.findIndex((member) => member.id === id);
   if (at >= 0) {
-    for (const gone of saved.squad.filter((member) => member.id === id)) removed.set(id, gone);
+    keepBuild(saved.squad[at]);
     saved.squad = saved.squad.filter((member) => member.id !== id);
   } else {
     try {
-      const build = removed.get(id)?.build || (await invoke('default_build', { id }));
+      // As the player had it before, or fully raised until they say.
+      const kept = saved.kept.find((one) => one.id === id);
+      const member = kept ? { id, build: kept.build, confirmed: true } : { id, build: await invoke('default_build', { id }), confirmed: false };
       // A second tap may have been faster than the answer.
-      if (saved.squad.some((member) => member.id === id)) return;
-      saved.squad.push({ id, build });
+      if (saved.squad.some((other) => other.id === id)) return;
+      saved.squad.push(member);
+      dropKept(id);
     } catch (err) {
       if (error) {
         error.hidden = false;
@@ -850,11 +992,13 @@ async function tellEnemy() {
 
 // ---------------------------------------------------------------- build sheet
 
-// Changes are saved as they're made, so there's no way to lose them.
+// Changes are saved as they're made, so there's no way to lose them. A build
+// nobody set yet is asked for: saving it, or changing it, makes it the
+// player's own.
 async function openBuild(id) {
   const member = saved.squad.find((one) => one.id === id);
   if (!member) return;
-  editing = { id, build: clone(member.build) };
+  editing = { id, build: clone(member.build), ask: unset(member), fresh: true };
   openSheet('<div class="stack" id="build"><p class="faint small">Loading…</p></div>');
   await renderBuild();
 }
@@ -886,10 +1030,20 @@ async function renderBuild() {
   const box = $('#build');
   if (!box || !editing || mine !== buildRenders) return;
   const focused = focusedIn(box);
-  box.innerHTML = buildSheet(op, build, report, error);
+  const walk = tour ? { at: tour.at, of: tour.ids.length } : null;
+  box.innerHTML = buildSheet(op, build, report, error, { ask: editing.ask, walk });
   wireBuild(box, op);
   fillAvatars(box);
-  if (focused) $(focused, box)?.focus({ preventScroll: true });
+  if (editing.fresh) {
+    // A build that was just opened starts at its top, where its name is read.
+    editing.fresh = false;
+    const sheet = box.closest('.sheet');
+    sheet.setAttribute('aria-labelledby', 'build-title');
+    sheet.scrollTop = 0;
+    $('#build-title', box).focus({ preventScroll: true });
+  } else if (focused) {
+    $(focused, box)?.focus({ preventScroll: true });
+  }
 }
 
 // A selector for the control that has the focus, to find it again once the
@@ -902,7 +1056,9 @@ function focusedIn(box) {
   return name ? `${node.localName}[${name}="${node.getAttribute(name)}"]` : null;
 }
 
-function buildSheet(op, b, report, error) {
+// `ask`: the build was never set, so the sheet says why it matters and saves
+// it. `walk`: it's one of several asked for in a row, { at, of }.
+function buildSheet(op, b, report, error, { ask = false, walk = null } = {}) {
   const elites = op.max_levels
     .map((_, e) => `<button type="button" data-elite="${e}" aria-pressed="${e === b.elite}">E${e}</button>`)
     .join('');
@@ -948,15 +1104,28 @@ function buildSheet(op, b, report, error) {
   }
   const stats = report ? `<p class="faint small">ATK ${num(report.stats.atk)} · attacks every ${report.stats.interval.toFixed(2)} s</p>` : '';
 
+  const more = walk ? walk.of - walk.at - 1 : 0;
+  const title = walk
+    ? `${esc(op.name)}'s build${walk.of > 1 ? ` <span class="step">(${walk.at + 1} of ${walk.of})</span>` : ''}`
+    : esc(op.name);
+  // Leaving the builds that are still to come is said in words.
+  const close = more
+    ? '<button class="text-btn" type="button" data-close>Skip all</button>'
+    : `<button class="icon-btn" type="button" data-close aria-label="Close">${ICON_CLOSE}</button>`;
+  let finish = '<button class="btn primary" type="button" data-close>Done</button>';
+  if (ask) finish = `<button class="btn primary" type="button" id="save">${more ? 'Save and next' : 'Save'}</button>`;
+  if (walk) finish = `<button class="btn" type="button" id="skip">Skip</button>${finish}`;
+
   return `
     <div class="sheet-head">
       ${tile(op, 56, b.elite, { big: true })}
       <div class="grow">
-        <h2>${esc(op.name)}</h2>
+        <h2 id="build-title" tabindex="-1">${title}</h2>
         <span class="faint small">${op.rarity}★ ${esc(op.class)} · ${esc(capitalize(op.damage_type))}</span>
       </div>
-      <button class="icon-btn" type="button" data-close aria-label="Close">${ICON_CLOSE}</button>
+      ${close}
     </div>
+    ${ask ? '<p class="hint">The numbers are only right for your own build. This one starts fully raised.</p>' : ''}
     <div class="lbl" role="radiogroup" aria-label="Skill">Skill<div class="skills">${skills}</div></div>
     ${levelCap ? `<div class="lbl" role="group" aria-label="Skill level">Skill level<div class="chips five">${skillLevels}</div></div>` : ''}
     ${modules}
@@ -972,11 +1141,12 @@ function buildSheet(op, b, report, error) {
     <div class="lbl" role="group" aria-label="Potential">Potential<div class="chips six">${potentials}</div></div>
     ${stats}
     ${report && op.deals_damage ? talentList(report.talents, b) : ''}
+    ${report ? teamList(report.team) : ''}
     ${error ? `<p class="error">${esc(error)}</p>` : ''}
-    <button class="btn danger" type="button" id="remove">Remove from squad</button>
-    <div class="sheet-foot">
+    ${walk ? '' : '<button class="btn danger" type="button" id="remove">Remove from squad</button>'}
+    <div class="sheet-foot${walk ? ' walk' : ''}">
       <span class="grow">${result}</span>
-      <button class="btn primary" type="button" data-close>Done</button>
+      ${finish}
     </div>`;
 }
 
@@ -1017,6 +1187,23 @@ function talentList(talents, b) {
     </div>`;
 }
 
+// What the build does for its teammates' damage in live mode.
+function teamList(team) {
+  if (!team?.length) return '';
+  const cards = team
+    .map(
+      (t) => `<div class="talent">
+      <span class="talent-head"><span class="name">${esc(t.name)}</span><span class="status">${esc(t.when)}</span></span>
+      <span class="sub">${esc(t.text)}</span>
+    </div>`,
+    )
+    .join('');
+  return `<div class="lbl" role="group" aria-label="For the team">For the team
+      <div class="talents">${cards}</div>
+      <span class="faint small">Counted for teammates in live mode, as if they are in range.</span>
+    </div>`;
+}
+
 function talentCard(t, on) {
   const text = `<span class="sub">${esc(t.description)}</span>`;
   const relevant = t.when !== 'locked' && t.when !== 'others';
@@ -1038,11 +1225,15 @@ function talentCard(t, on) {
 
 function wireBuild(box, op) {
   const { id, build: b } = editing;
+  // What is still on screen from the build before does nothing to this one.
+  const current = () => editing?.build === b;
   const update = (change) => () => {
     const member = saved.squad.find((one) => one.id === id);
-    if (!member) return;
+    if (!member || !current()) return;
     change();
     member.build = clone(b);
+    // Changed by the player: it's theirs now.
+    member.confirmed = true;
     persist();
     renderBuild();
   };
@@ -1087,7 +1278,20 @@ function wireBuild(box, op) {
     dropLockedModule(op, b);
   });
   $('#trust', box).onchange = update(() => (b.trust_pct = clampInt($('#trust', box).value, 0, 200)));
-  $('#remove', box).onclick = removeEditing;
+  const remove = $('#remove', box);
+  if (remove) remove.onclick = removeEditing;
+  // Saved as it is: the build is the player's own, changed or not.
+  const save = $('#save', box);
+  if (save) {
+    save.onclick = () => {
+      if (!current()) return;
+      confirmBuild(id);
+      if (tour) tourNext();
+      else history.back();
+    };
+  }
+  const skip = $('#skip', box);
+  if (skip) skip.onclick = () => current() && tourNext();
   wireClose();
 }
 
@@ -1099,13 +1303,14 @@ async function removeEditing() {
   const index = saved.squad.findIndex((member) => member.id === id);
   if (index < 0) return;
   const [gone] = saved.squad.splice(index, 1);
-  removed.set(id, gone);
+  keepBuild(gone);
   persist();
   history.back();
   const name = await operatorDetail(id).then((op) => op.name, () => 'Operator');
   toast(`${name} removed`, 'Undo', () => {
     if (saved.squad.some((member) => member.id === id)) return;
     saved.squad.splice(index, 0, gone);
+    dropKept(id);
     persist();
     renderSquad();
   });
@@ -1450,6 +1655,7 @@ function showLive() {
       <section class="section col main" aria-labelledby="live-squad-title">
         <h2 class="label" id="live-squad-title">Operators</h2>
         <ul class="rows live" id="live-rows" aria-live="off"><li class="empty faint">Waiting for the first picture…</li></ul>
+        <p class="faint small" id="live-team" hidden></p>
         ${unseen}
       </section>
       <div class="col rest">
@@ -1530,6 +1736,13 @@ function renderLive(update) {
     ? `Reading a ${update.width}×${update.height} picture, ${Math.round(update.pictures_per_second)} a second.`
     : '';
   $('#live-small').hidden = !(update.scale != null && update.scale < SMALL_GAME);
+  // What operators are doing for each other right now.
+  const helping = [...new Set(battle.auras || [])];
+  const team = $('#live-team');
+  if (team) {
+    team.hidden = !helping.length;
+    team.textContent = helping.length ? `Counted from teammates now: ${helping.join(', ')}.` : '';
+  }
 
   if (!live.rows) {
     live.rows = new Map();
@@ -1612,8 +1825,12 @@ async function boot() {
     // A page that was reloaded knows nothing of a watch it started before:
     // it's ended here, or it would run on with nothing to stop it.
     if (canLive) await invoke('live_stop').catch(() => {});
-    if (status.ready) showHome();
-    else showFirstRun(status);
+    if (status.ready) {
+      await settleBuilds();
+      showHome();
+    } else {
+      showFirstRun(status);
+    }
   } catch (err) {
     $('#app').innerHTML = `<p class="error">The app couldn't start: ${esc(err)}</p>`;
   }

@@ -76,6 +76,28 @@ pub struct Update {
     pub pictures_per_second: f64,
     /// Where the game's window is on the screen, while it can be seen.
     pub window: Option<Place>,
+    /// An operator was placed a moment ago and its bars still haven't
+    /// shown. A panel that lies over the pictures should go until they're
+    /// found: they may be under it. Only while the game runs: nothing is
+    /// found while it stands still.
+    pub looking: bool,
+    /// Where the bars of the operators that are followed are in the picture:
+    /// a panel over it should keep clear of them.
+    pub bars: Vec<Bars>,
+    /// The operators on the field whose skills can't be seen, by id: their
+    /// bars were never found, or are under such a panel now.
+    pub unseen: Vec<String>,
+}
+
+/// Where a followed operator's bars are in the picture, in parts of its
+/// width and height.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Bars {
+    pub id: String,
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
 }
 
 /// What can be asked of a watch while it runs.
@@ -154,6 +176,7 @@ impl<S: Source> Watch<S> {
         };
         self.size = (frame.width(), frame.height());
         self.read_at = Some(now);
+        self.live.set_cover(self.source.cover());
         let events = self.live.frame(&frame, now);
         if matches!(self.live.screen(), None | Some(HudState::Absent)) {
             self.gone_since.get_or_insert(now);
@@ -186,6 +209,11 @@ impl<S: Source> Watch<S> {
             scale: self.live.reader().layout().map(|layout| layout.scale),
             pictures_per_second: self.news.len() as f64 / RATE_OVER,
             window: if self.hidden { None } else { self.source.place() },
+            looking: matches!(self.live.screen(), Some(HudState::Running(_))) && self.live.looking(),
+            bars: (self.live.bars().into_iter())
+                .map(|(id, [left, top, right, bottom])| Bars { id, left, top, right, bottom })
+                .collect(),
+            unseen: self.live.unseen(),
         }
     }
 
@@ -257,6 +285,8 @@ mod tests {
         turns: VecDeque<Step>,
         shown: Option<Vec<u8>>,
         size: (usize, usize),
+        /// Where this app's panel lies over the pictures.
+        cover: Option<[f64; 4]>,
     }
 
     enum Step {
@@ -289,6 +319,10 @@ mod tests {
         fn place(&self) -> Option<Place> {
             Some(Place { x: 40, y: -8, width: W as u32, height: H as u32, front: true })
         }
+
+        fn cover(&self) -> Option<[f64; 4]> {
+            self.cover
+        }
     }
 
     fn grey(level: u8) -> Vec<u8> {
@@ -302,7 +336,7 @@ mod tests {
             ..OperatorSetup::default()
         };
         let live = Live::new(Squad::new(), vec![setup], Enemy { def: 0.0, res: 0.0 });
-        Watch::new(Script { turns: steps.into(), shown: None, size: (W, H) }, live)
+        Watch::new(Script { turns: steps.into(), shown: None, size: (W, H), cover: None }, live)
     }
 
     /// A watch over drawn battle screens, with "a" and "b" in the squad.
@@ -315,7 +349,7 @@ mod tests {
         ];
         let squad = testing::squad(&[("a", &avatars[0]), ("b", &avatars[1])]);
         let live = Live::new(squad, setups, Enemy { def: 0.0, res: 0.0 });
-        Watch::new(Script { turns: VecDeque::new(), shown: None, size: (testing::WIDTH, testing::HEIGHT) }, live)
+        Watch::new(Script { turns: VecDeque::new(), shown: None, size: (testing::WIDTH, testing::HEIGHT), cover: None }, live)
     }
 
     /// Shows one drawn screen for `seconds`, as a game drawing 20 times a
@@ -398,7 +432,7 @@ mod tests {
     fn run_reports_until_told_to_stop_and_passes_on_what_is_asked() {
         let setup = OperatorSetup { id: "a".into(), ..OperatorSetup::default() };
         let live = Live::new(Squad::new(), vec![setup], Enemy { def: 0.0, res: 0.0 });
-        let source = Script { turns: vec![Step::Show(grey(90))].into(), shown: None, size: (W, H) };
+        let source = Script { turns: vec![Step::Show(grey(90))].into(), shown: None, size: (W, H), cover: None };
         let stop = AtomicBool::new(false);
         let (ask, controls) = std::sync::mpsc::channel();
         ask.send(Control::Enemy(Enemy { def: 123.0, res: 0.0 }, Vec::new())).unwrap();
@@ -424,7 +458,7 @@ mod tests {
     #[test]
     fn run_ends_with_the_reason_when_the_window_goes() {
         let live = Live::new(Squad::new(), Vec::new(), Enemy { def: 0.0, res: 0.0 });
-        let source = Script { turns: vec![Step::Show(grey(90)), Step::Nothing, Step::Closed].into(), shown: None, size: (W, H) };
+        let source = Script { turns: vec![Step::Show(grey(90)), Step::Nothing, Step::Closed].into(), shown: None, size: (W, H), cover: None };
         let (_ask, controls) = std::sync::mpsc::channel();
         let done = run(source, live, &AtomicBool::new(false), &controls, |_| {});
         assert_eq!(done, Err(CaptureError::Closed));
@@ -483,6 +517,51 @@ mod tests {
         let fresh = w.update(clock);
         assert_eq!((fresh.battle.team_total_damage, fresh.battle.game_time), (0.0, 0.0));
         assert_eq!(fresh.battle.operators[0].time_deployed, 0.0);
+    }
+
+    #[test]
+    fn an_operator_placed_under_the_panel_is_found_when_it_steps_aside() {
+        let avatars = [testing::avatar(1), testing::avatar(2), testing::avatar(3)];
+        let [a, b, s] = &avatars;
+        let mut w = battle_watch(&avatars);
+        let all = [Spec::Card(s, 3), Spec::Card(b, 2), Spec::Card(a, 1)];
+        let placed = [Spec::Card(s, 3), Spec::Card(b, 2)];
+        let own = |running: bool| [(800, 520, running, 1.0)];
+        let (mut clock, mut events) = (50.0, Vec::new());
+        // The panel lies over the tile the operator is placed on.
+        w.source.cover = Some([0.4, 0.4, 0.5, 0.6]);
+        show(&mut w, &mut clock, battle_screen(Hud::Running, &all, &[]), 0.8, &mut events);
+        show(&mut w, &mut clock, battle_screen(Hud::Selecting, &all, &[]), 0.3, &mut events);
+        show(&mut w, &mut clock, battle_screen(Hud::Running, &placed, &own(false)), 0.5, &mut events);
+        assert!(events.contains(&BattleEvent::Deployed { op: "a".into() }), "{events:?}");
+        show(&mut w, &mut clock, battle_screen(Hud::Running, &placed, &own(false)), 0.6, &mut events);
+        let hidden = w.update(clock);
+        assert!(hidden.looking && hidden.bars.is_empty() && hidden.unseen.is_empty(), "{hidden:?}");
+
+        // It goes, as asked: the operator is found, and its skill with it.
+        w.source.cover = None;
+        show(&mut w, &mut clock, battle_screen(Hud::Running, &placed, &own(false)), 1.0, &mut events);
+        let found = w.update(clock);
+        assert!(!found.looking && found.unseen.is_empty());
+        let [bars] = &found.bars[..] else { panic!("{:?}", found.bars) };
+        assert_eq!(bars.id, "a");
+        let near = |part: f64, px: f64, of: f64| (part * of - px).abs() <= 2.0;
+        assert!(near(bars.left, 800.0, 1920.0) && near(bars.top, 520.0, 1080.0), "{bars:?}");
+        assert!(near(bars.right, 912.0, 1920.0) && near(bars.bottom, 532.0, 1080.0), "{bars:?}");
+        show(&mut w, &mut clock, battle_screen(Hud::Running, &placed, &own(true)), 0.5, &mut events);
+        assert!(events.contains(&BattleEvent::SkillStarted { op: "a".into() }));
+
+        // Back over the operator, it hides the skill: that's said, and the
+        // skill stops counting until it shows again.
+        w.source.cover = Some([0.4, 0.4, 0.5, 0.6]);
+        show(&mut w, &mut clock, battle_screen(Hud::Running, &placed, &own(true)), 3.0, &mut events);
+        let covered = w.update(clock);
+        assert_eq!(covered.unseen, ["a"]);
+        assert!(events.contains(&BattleEvent::SkillLost { op: "a".into() }) && !covered.battle.operators[0].skill_active);
+        w.source.cover = None;
+        show(&mut w, &mut clock, battle_screen(Hud::Running, &placed, &own(true)), 0.5, &mut events);
+        assert!(events.contains(&BattleEvent::SkillFound { op: "a".into() }) && w.update(clock).battle.operators[0].skill_active);
+        assert_eq!(w.live().refused(), 0);
     }
 
     #[test]

@@ -66,6 +66,7 @@ fn describe(e: &BattleEvent) -> String {
         BattleEvent::SkillStarted { op } => format!("{op} skill on"),
         BattleEvent::SkillEnded { op } => format!("{op} skill off"),
         BattleEvent::SkillLost { op } => format!("{op} skill out of sight"),
+        BattleEvent::SkillFound { op } => format!("{op} skill in sight again"),
         BattleEvent::SpeedChanged { speed } => format!("speed {speed}x"),
         BattleEvent::Paused => "paused".into(),
         BattleEvent::Resumed => "resumed".into(),

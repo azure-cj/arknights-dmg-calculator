@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use dps_core::Enemy;
+use dps_core::{AuraWhen, Enemy, HitWhen, Reach};
 use dps_data::{convert, BuildChoice, GameData, SkillKind, Tables, TalentWhen};
 
 fn real_data() -> GameData {
@@ -120,6 +120,189 @@ fn situational_talents_only_count_when_turned_on() {
     let enemy = Enemy::default();
     let (off, on) = (absinthe.setup(&off).unwrap(), absinthe.setup(&on).unwrap());
     assert!((on.normal_dps(&enemy) / off.normal_dps(&enemy) - enforcer.effects.damage_mult).abs() < 1e-9);
+}
+
+#[test]
+#[ignore = "needs downloaded game data"]
+fn class_traits_are_counted() {
+    let data = real_data();
+    let one = |name: &str| data.search(name)[0];
+    let enemy = Enemy::default();
+
+    // Hunters hit for 120% ATK with ammo, always.
+    let ray = one("Ray");
+    let t = ray.class_trait.as_ref().unwrap();
+    assert_eq!((t.when, t.effects.atk_scale), (TalentWhen::Always, 1.2));
+    let setup = ray.setup(&BuildChoice::maxed(ray)).unwrap();
+    assert!((setup.normal.atk_scale - 1.2).abs() < 1e-9);
+    assert!(setup.skill.atk_scale >= 1.2);
+
+    // Instructors only on enemies they don't block: the player says so.
+    let dobermann = one("Dobermann");
+    let t = dobermann.class_trait.as_ref().unwrap();
+    assert_eq!((t.when, t.effects.atk_scale), (TalentWhen::Situational, 1.2));
+    let off = BuildChoice::maxed(dobermann);
+    let on = BuildChoice { talents_on: vec![dobermann.trait_switch()], ..off.clone() };
+    let (off, on) = (dobermann.setup(&off).unwrap(), dobermann.setup(&on).unwrap());
+    assert!((on.skill_dps(&enemy) / off.skill_dps(&enemy) - 1.2).abs() < 1e-9);
+    assert_eq!(one("Closure").class_trait.as_ref().unwrap().effects.atk_scale, 1.5);
+    assert_eq!(one("Pinecone").class_trait.as_ref().unwrap().effects.atk_scale, 1.5);
+
+    // A Mech-Accord Caster's drone hits along with her, for 110% ATK.
+    let kjera = one("Kjera");
+    let first = BuildChoice { skill: Some(0), skill_level: 7, ..BuildChoice::maxed(kjera) };
+    let setup = kjera.setup(&first).unwrap();
+    assert_eq!(setup.extras.len(), 1);
+    assert_eq!((setup.extras[0].profile.atk_scale, setup.extras[0].when), (1.1, HitWhen::Attack));
+    assert!((setup.skill_dps(&enemy) / setup.skill.dps(&enemy) - 2.1).abs() < 1e-9);
+    assert!(!kjera.skills[0].levels[6].unhandled.is_empty());
+    // Not twice where the skill's own numbers hold it.
+    let second = kjera.setup(&BuildChoice::maxed(kjera)).unwrap();
+    assert_eq!(second.extras.len(), 1);
+    assert!(kjera.skills[1].levels[9].trait_in);
+    let executor = one("Executor");
+    let with = BuildChoice { skill: Some(0), skill_level: 7, talents_on: vec![executor.trait_switch()], ..BuildChoice::maxed(executor) };
+    let without = BuildChoice { talents_on: Vec::new(), ..with.clone() };
+    assert_eq!(executor.setup(&with).unwrap().skill.atk_scale, executor.setup(&without).unwrap().skill.atk_scale);
+
+    // Classes without one that's counted have none.
+    assert!(one("Exusiai").class_trait.is_none());
+}
+
+#[test]
+#[ignore = "needs downloaded game data"]
+fn what_operators_do_for_their_team_is_read() {
+    let data = real_data();
+    let one = |name: &str| data.search(name)[0];
+    // Everything on the list is found in the tables, with numbers that make sense.
+    let found: usize = data.operators.iter().map(|op| op.team.len()).sum();
+    assert_eq!(found, dps_data::team_listed());
+    for op in &data.operators {
+        for team in &op.team {
+            assert!(!team.name.is_empty() && !team.versions.is_empty(), "{}", op.name);
+            if let Some(skill) = team.skill {
+                assert_eq!(team.versions.len(), op.skills[skill].levels.len(), "{} {}", op.name, team.name);
+            }
+            for v in &team.versions {
+                let e = v.effect;
+                let parts = [e.atk_pct, v.inspire_of_atk, e.fragile, e.physical_taken, e.arts_taken, e.def_pct, e.res_pct];
+                assert!(parts.iter().all(|p| (0.0..=1.5).contains(p)), "{} {}: {v:?}", op.name, team.name);
+                assert!((0.0..=60.0).contains(&e.aspd) && (0.0..=500.0).contains(&e.def_flat) && (0.0..=50.0).contains(&e.res_flat), "{} {}: {v:?}", op.name, team.name);
+                assert!(parts.iter().sum::<f64>() + e.aspd + e.def_flat + e.res_flat > 0.0, "{} {}: nothing", op.name, team.name);
+            }
+            if let Some(boost) = &team.boost {
+                assert_eq!(boost.by.len(), op.skills[boost.skill].levels.len(), "{} {}", op.name, team.name);
+                assert!(boost.by.iter().all(|by| (1.0..=3.0).contains(by)), "{} {}", op.name, team.name);
+            }
+            // A group is one that some operator is in.
+            if let Reach::Group(group) = &team.reach {
+                assert!(group == "ammo" || data.operators.iter().any(|o| o.groups.contains(group)), "{}: nobody is in {group}", op.name);
+            }
+        }
+    }
+
+    // Eyjafjalla on the field: Casters' ATK +14% at Elite 2, +16% with potential 5.
+    let eyja = one("Eyjafjalla");
+    let aura = &eyja.setup(&BuildChoice::maxed(eyja)).unwrap().auras[0];
+    assert_eq!((aura.when, &aura.reach, aura.own), (AuraWhen::Field, &Reach::Group("CASTER".into()), false));
+    assert!((aura.effect.atk_pct - 0.14).abs() < 1e-9);
+    let potential = BuildChoice { potential: 6, ..BuildChoice::maxed(eyja) };
+    assert!((eyja.setup(&potential).unwrap().auras[0].effect.atk_pct - 0.16).abs() < 1e-9);
+    assert!(one("Amiya").groups.contains(&"CASTER".to_string()));
+    // Before the talent unlocks there's nothing.
+    let fresh = BuildChoice { elite: 0, level: 1, skill: Some(0), skill_level: 1, ..BuildChoice::default() };
+    assert!(eyja.setup(&fresh).unwrap().auras.is_empty());
+
+    // Ifrit: enemies in range lose 40% RES, and 20 more during her third skill.
+    let ifrit = one("Ifrit");
+    let auras = ifrit.setup(&BuildChoice::maxed(ifrit)).unwrap().auras;
+    assert_eq!(auras.len(), 2);
+    assert!(auras.iter().all(|a| a.reach == Reach::Enemy));
+    assert!((auras[0].effect.res_pct - 0.4).abs() < 1e-9 && auras[0].when == AuraWhen::Field);
+    assert!((auras[1].effect.res_flat - 20.0).abs() < 1e-9 && auras[1].when == AuraWhen::Skill);
+    // With another skill picked, only the talent.
+    let other = BuildChoice { skill: Some(1), ..BuildChoice::maxed(ifrit) };
+    assert_eq!(ifrit.setup(&other).unwrap().auras.len(), 1);
+
+    // Sora's second skill: Inspiration of all her ATK.
+    let sora = one("Sora");
+    let c = BuildChoice::maxed(sora);
+    let aura = &sora.setup(&c).unwrap().auras[0];
+    assert!((aura.effect.inspire - sora.stats(&c).unwrap().atk).abs() < 1e-6);
+    assert_eq!((aura.when, &aura.reach), (AuraWhen::Skill, &Reach::Allies));
+
+    // Suzuran: Slowed enemies take 20% more damage, which the player says
+    // they are; during her third skill twice that, and it slows them itself.
+    let suzuran = one("Suzuran");
+    let fragile = |c: &BuildChoice| -> Vec<(AuraWhen, f64)> {
+        let auras = suzuran.setup(c).unwrap().auras;
+        auras.iter().map(|a| (a.when, (a.effect.fragile * 100.0).round())).collect()
+    };
+    let switch = suzuran.talents.iter().position(|t| t.name == "Binding Circle").unwrap();
+    let (off, on) = (BuildChoice::maxed(suzuran), BuildChoice { talents_on: vec![switch], ..BuildChoice::maxed(suzuran) });
+    assert_eq!(fragile(&off), [(AuraWhen::Skill, 40.0)]);
+    assert_eq!(fragile(&on), [(AuraWhen::Skill, 40.0), (AuraWhen::Field, 20.0)]);
+    assert!(fragile(&BuildChoice { skill: Some(0), skill_level: 7, ..off }).is_empty());
+
+    // What's in an operator's own numbers isn't marked as for itself too,
+    // and what isn't, is: Pallas is a Minoan with nothing of her talent counted.
+    let pallas = one("Pallas");
+    let aura = &pallas.setup(&BuildChoice::maxed(pallas)).unwrap().auras[0];
+    assert!(aura.own && (aura.effect.atk_pct - 0.25).abs() < 1e-9 && pallas.groups.contains(&"minos".to_string()));
+    for op in &data.operators {
+        for team in op.team.iter().filter(|team| team.switch) {
+            let talent = op.talents.iter().find(|t| t.name == team.name).unwrap_or_else(|| panic!("{}: no switch for {}", op.name, team.name));
+            assert!(talent.upgrades.iter().all(|u| u.when == dps_data::TalentWhen::Situational), "{} {}", op.name, team.name);
+        }
+    }
+
+    // Ammo skills are a group of their own, for Exusiai the New Covenant.
+    let chen = one("Ch'en the Holungday");
+    assert!(chen.setup(&BuildChoice::maxed(chen)).unwrap().groups.contains(&"ammo".to_string()));
+    assert!(!eyja.setup(&BuildChoice::maxed(eyja)).unwrap().groups.contains(&"ammo".to_string()));
+}
+
+#[test]
+#[ignore = "needs downloaded game data"]
+fn teammates_change_each_others_numbers_in_a_battle() {
+    use dps_core::{Battle, BattleEvent};
+    let data = real_data();
+    let setup = |name: &str| {
+        let op = data.search(name)[0];
+        op.setup(&BuildChoice::maxed(op)).unwrap()
+    };
+    let (eyja, ifrit) = (setup("Eyjafjalla"), setup("Ifrit"));
+    let enemy = Enemy { def: 300.0, res: 50.0 };
+    let mut battle = Battle::new(enemy, vec![eyja.clone(), ifrit.clone()]);
+    let event = |battle: &mut Battle, event: BattleEvent| battle.apply(event).unwrap();
+    let dps = |battle: &Battle, id: &str| battle.snapshot().operators.iter().find(|o| o.id == id).unwrap().live_dps;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6 * b.abs().max(1.0);
+
+    event(&mut battle, BattleEvent::Deployed { op: eyja.id.clone() });
+    event(&mut battle, BattleEvent::SkillStarted { op: eyja.id.clone() });
+    assert!(near(dps(&battle, &eyja.id), eyja.skill_dps(&enemy)));
+    // Her own talent is for the other Casters, of which there are none yet:
+    // it isn't given to her twice, and isn't named.
+    assert!(battle.snapshot().auras.is_empty());
+
+    // Ifrit on the field takes 40% off the enemy's RES for Eyjafjalla.
+    event(&mut battle, BattleEvent::Deployed { op: ifrit.id.clone() });
+    assert!(near(dps(&battle, &eyja.id), eyja.skill_dps(&Enemy { def: 300.0, res: 30.0 })));
+    assert_eq!(battle.snapshot().auras.len(), 2);
+
+    // Her third skill takes 20 more off first; and she has Eyjafjalla's +14% ATK for Casters.
+    event(&mut battle, BattleEvent::SkillStarted { op: ifrit.id.clone() });
+    assert!(near(dps(&battle, &eyja.id), eyja.skill_dps(&Enemy { def: 300.0, res: 18.0 })));
+    assert_eq!(battle.snapshot().auras.len(), 3);
+    let mut helped = ifrit.clone();
+    helped.skill.atk_pct += 0.14;
+    helped.extras.iter_mut().for_each(|extra| extra.profile.atk_pct += 0.14);
+    assert!(near(dps(&battle, &ifrit.id), helped.skill_dps(&enemy)));
+    assert!(dps(&battle, &ifrit.id) > ifrit.skill_dps(&enemy));
+
+    // Gone with her.
+    event(&mut battle, BattleEvent::Retreated { op: ifrit.id.clone() });
+    assert!(near(dps(&battle, &eyja.id), eyja.skill_dps(&enemy)));
 }
 
 #[test]

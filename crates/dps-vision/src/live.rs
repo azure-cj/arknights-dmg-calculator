@@ -9,7 +9,7 @@
 
 use dps_core::{Battle, BattleEvent, BattleSnapshot, Enemy, OperatorSetup};
 
-use crate::frame::Frame;
+use crate::frame::{Frame, Rect};
 use crate::hud::HudState;
 use crate::reader::Reader;
 use crate::squad::Squad;
@@ -46,6 +46,10 @@ pub const SAME_BATTLE_READINGS: u32 = 10;
 /// battle.
 pub const OVER_AFTER: f64 = 3.0;
 
+/// How far past its edges the panel over the game counts as hiding the
+/// picture, in pixels: a picture made smaller smears them.
+const SMEAR: f64 = 3.0;
+
 pub struct Live {
     squad: Squad,
     setups: Vec<OperatorSetup>,
@@ -68,6 +72,11 @@ pub struct Live {
     returning: Option<(u32, Vec<usize>)>,
     battles: u32,
     refused: u32,
+    /// Where the app's own panel lies over the picture: see
+    /// [`Live::set_cover`].
+    cover: Option<[f64; 4]>,
+    /// The size of the last frame.
+    size: (usize, usize),
 }
 
 impl Live {
@@ -91,7 +100,24 @@ impl Live {
             returning: None,
             battles: 0,
             refused: 0,
+            cover: None,
+            size: (0, 0),
         }
+    }
+
+    /// Tells where the app's own panel lies over the frames from here on, if
+    /// it does (on a phone, where the capture sees it): left, top, right and
+    /// bottom, in parts of their width and height. Nothing is read under it.
+    pub fn set_cover(&mut self, cover: Option<[f64; 4]>) {
+        self.cover = cover;
+    }
+
+    fn cover_in(&self, frame: &Frame) -> Option<Rect> {
+        let [left, top, right, bottom] = self.cover?;
+        let (w, h) = (frame.width() as f64, frame.height() as f64);
+        let (x0, y0) = ((left * w - SMEAR).clamp(0.0, w).floor(), (top * h - SMEAR).clamp(0.0, h).floor());
+        let (x1, y1) = ((right * w + SMEAR).clamp(0.0, w).ceil(), (bottom * h + SMEAR).clamp(0.0, h).ceil());
+        (x1 > x0 && y1 > y0).then(|| Rect { x: x0 as usize, y: y0 as usize, w: (x1 - x0) as usize, h: (y1 - y0) as usize })
     }
 
     /// Takes one frame, captured at `seconds` on any steady clock, and
@@ -111,6 +137,8 @@ impl Live {
             self.quick = since.is_some_and(|gone| (0.0..OPERATOR_STEP).contains(&gone));
             self.last_operators = Some(seconds);
         }
+        self.size = (frame.width(), frame.height());
+        self.reader.cover(self.cover_in(frame));
         let mut events = self.reader.read_with(frame, operators);
 
         let on_screen = |reader: &Reader| !matches!(reader.state(), None | Some(HudState::Absent));
@@ -148,6 +176,7 @@ impl Live {
             // This frame is the first of the new battle.
             self.start_over();
             self.last_operators = Some(seconds);
+            self.reader.cover(self.cover_in(frame));
             events = self.reader.read_with(frame, true);
             step = 0.0;
         }
@@ -222,6 +251,28 @@ impl Live {
 
     pub fn reader(&self) -> &Reader {
         &self.reader
+    }
+
+    /// An operator was placed a moment ago and its bars still haven't
+    /// shown: the panel should go until they're found, in case they're
+    /// under it.
+    pub fn looking(&self) -> bool {
+        self.reader.looking()
+    }
+
+    /// The operators on the field whose skills can't be seen, by id: their
+    /// bars were never found, or are under the panel now.
+    pub fn unseen(&self) -> Vec<String> {
+        self.reader.unseen().map(|member| self.squad.id(member).to_string()).collect()
+    }
+
+    /// The operators whose bars are followed, by id, each with where its
+    /// bars are in the last frame: left, top, right and bottom, in parts of
+    /// its width and height.
+    pub fn bars(&self) -> Vec<(String, [f64; 4])> {
+        let (w, h) = (self.size.0.max(1) as f64, self.size.1.max(1) as f64);
+        let part = |r: Rect| [r.x as f64 / w, r.y as f64 / h, (r.x + r.w) as f64 / w, (r.y + r.h) as f64 / h];
+        self.reader.places().map(|(member, place)| (self.squad.id(member).to_string(), part(place))).collect()
     }
 
     /// What the screen shows, once it's been seen on two frames: `None`

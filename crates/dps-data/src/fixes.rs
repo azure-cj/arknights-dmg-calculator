@@ -50,7 +50,7 @@ fn one() -> f64 {
 }
 
 impl Value {
-    fn get(&self, params: &[Blackboard]) -> Result<f64, String> {
+    pub(crate) fn get(&self, params: &[Blackboard]) -> Result<f64, String> {
         let param = |key: &str| {
             params.iter().find(|p| p.key == key).map(|p| p.value).ok_or_else(|| format!("fix: no parameter {key}"))
         };
@@ -103,6 +103,10 @@ pub struct Fix {
     on_placing: bool,
     /// The operator doesn't attack while the skill is on: only `extras` count.
     no_attack: bool,
+    /// The class trait isn't added. The numbers hold it already (the drone
+    /// of a Mech-Accord Caster, a Spreadshooter's 150% on the row in
+    /// front), or the damage isn't the operator's own attack.
+    trait_in: bool,
     extras: Vec<Extra>,
     /// What still isn't counted right. Without it the skill counts as exact.
     approx: Option<String>,
@@ -127,6 +131,7 @@ impl Fix {
         }
         level.on_placing = self.on_placing;
         level.no_attack = self.no_attack;
+        level.trait_in = self.trait_in;
         level.extras = self
             .extras
             .iter()
@@ -235,6 +240,7 @@ mod tests {
             extras: Vec::new(),
             on_placing: false,
             no_attack: false,
+            trait_in: false,
             unhandled: vec!["blast".into()],
         };
         let mut l = level();

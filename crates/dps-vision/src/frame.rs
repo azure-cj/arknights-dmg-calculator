@@ -11,6 +11,13 @@ pub struct Rect {
     pub h: usize,
 }
 
+impl Rect {
+    /// Whether the two share any pixel.
+    pub fn meets(&self, other: &Rect) -> bool {
+        self.x < other.x + other.w && other.x < self.x + self.w && self.y < other.y + other.h && other.y < self.y + self.h
+    }
+}
+
 /// One screen image: 8-bit RGBA, rows top to bottom.
 #[derive(Clone, Copy)]
 pub struct Frame<'a> {

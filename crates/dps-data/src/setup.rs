@@ -2,10 +2,10 @@
 
 use std::fmt;
 
-use dps_core::{AttackProfile, Attributes, Build, OperatorSetup, ProcSkill};
+use dps_core::{AttackProfile, Attributes, Aura, AuraWhen, Build, OperatorSetup, ProcSkill, TeamEffect};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{OperatorData, SkillData, SkillKind, SkillLevel, SpRecovery, TalentUpgrade};
+use crate::model::{extra_hits, OperatorData, SkillData, SkillKind, SkillLevel, SpRecovery, TalentUpgrade, TalentWhen, TraitData};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleChoice {
@@ -34,7 +34,9 @@ pub struct BuildChoice {
     /// The most enemies a multi-target skill is assumed to hit.
     pub targets: f64,
     /// Situational talents the player has turned on, as 0-based indices into
-    /// [`OperatorData::talents`]. Other talents apply by themselves.
+    /// [`OperatorData::talents`]. Other talents apply by themselves. One past
+    /// the last talent turns a situational class trait on
+    /// ([`OperatorData::trait_switch`]).
     pub talents_on: Vec<usize>,
 }
 
@@ -206,17 +208,36 @@ impl OperatorData {
             }
         }
 
+        // The class trait comes on top, except in a skill whose numbers
+        // hold it already.
+        let class = self.counted_trait(c);
+        let with_trait = |profile: &AttackProfile| class.map_or_else(|| profile.clone(), |t| t.effects.apply(profile, c.targets));
+        let chosen = self.chosen_skill(c)?;
+        let trait_in = chosen.is_some_and(|(_, level)| level.trait_in);
+        let plain_normal = normal.clone();
+        let normal = with_trait(&normal);
+        if !trait_in {
+            skill_base = with_trait(&skill_base);
+        }
+
         let mut setup = OperatorSetup {
             id: self.id.clone(),
             name: self.name.clone(),
             normal,
             skill: skill_base.clone(),
+            groups: self.groups.clone(),
             ..OperatorSetup::default()
         };
 
-        if let Some((_, level)) = self.chosen_skill(c)? {
+        if let Some((_, level)) = chosen {
             let mut on = level.apply(&skill_base, c.targets);
             setup.extras = level.extra_hits(&on, c.targets);
+            if let Some(class) = class.filter(|_| !trait_in && !level.no_attack) {
+                setup.extras.extend(extra_hits(&class.extras, &on, c.targets));
+            }
+            if level.kind == SkillKind::Ammo {
+                setup.groups.push("ammo".to_owned());
+            }
             if level.no_attack {
                 on.damage_mult = 0.0;
             }
@@ -236,7 +257,7 @@ impl OperatorData {
                         SpRecovery::Attack => level.sp_cost + 1.0,
                         _ => level.sp_cost / setup.normal.attack_interval() + 1.0,
                     };
-                    let profile = level.apply(&setup.normal, c.targets);
+                    let profile = level.apply(if trait_in { &plain_normal } else { &setup.normal }, c.targets);
                     setup.proc_skill = Some(ProcSkill { profile, every_attacks: every.max(1.0) });
                 }
                 SkillKind::Burst => {
@@ -253,6 +274,52 @@ impl OperatorData {
                 profile.damage_mult = 0.0;
             }
         }
+        setup.auras = self.auras(c, &setup);
         Ok(setup)
+    }
+
+    /// The class trait, if this build counts it: one that always holds, or
+    /// a situational one the player turned on.
+    pub fn counted_trait(&self, c: &BuildChoice) -> Option<&TraitData> {
+        self.class_trait.as_ref().filter(|t| match t.when {
+            TalentWhen::Always => true,
+            TalentWhen::Situational => c.talents_on.contains(&self.trait_switch()),
+            _ => false,
+        })
+    }
+
+    /// What this build does for its teammates' damage.
+    fn auras(&self, c: &BuildChoice, setup: &OperatorSetup) -> Vec<Aura> {
+        let level = usize::from(c.skill_level).wrapping_sub(1);
+        let mut auras = Vec::new();
+        for team in &self.team {
+            let version = match team.skill {
+                Some(skill) if c.skill == Some(skill) => team.versions.get(level),
+                Some(_) => None,
+                None => team.versions.iter().rev().find(|v| {
+                    let promoted = c.elite > v.unlock_elite || (c.elite == v.unlock_elite && c.level >= v.unlock_level);
+                    promoted && c.potential >= v.potential
+                }),
+            };
+            let Some(version) = version else { continue };
+            // One that depends on the fight counts when the player says so.
+            let on = !team.switch || {
+                let talent = self.talents.iter().position(|t| t.name == team.name);
+                talent.is_some_and(|index| c.talents_on.contains(&index))
+            };
+            // Inspiration is a part of the ATK the operator has by itself.
+            let effect = TeamEffect { inspire: version.inspire_of_atk * setup.normal.final_atk(), ..version.effect };
+            let aura = Aura { name: team.name.clone(), when: team.when, reach: team.reach.clone(), own: team.own, effect };
+            // A skill that makes it stronger does so while it's on, and
+            // brings about what it depends on by itself.
+            let boost = team.boost.as_ref().filter(|b| c.skill == Some(b.skill)).and_then(|b| b.by.get(level));
+            if let Some(&by) = boost {
+                auras.push(Aura { when: AuraWhen::Skill, effect: effect.times(by), ..aura.clone() });
+            }
+            if on {
+                auras.push(aura);
+            }
+        }
+        auras
     }
 }

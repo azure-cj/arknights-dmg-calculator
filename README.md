@@ -103,8 +103,11 @@ damage as the battle goes.
    [scrcpy](https://github.com/Genymobile/scrcpy) showing your phone. Keep
    the whole window on screen and not minimised. It can be behind other
    windows.
-2. In the app, pick your stage and enemy, add the operators you bring and
-   set their builds, then press **Start live** and pick the game's window.
+2. In the app, pick your stage and enemy and add the operators you bring.
+   The app then asks for each one's build (promotion, level, skill and its
+   level, potential, trust, module): the numbers are only right for your
+   own. An operator you skip is counted as fully raised and marked
+   **Build not set**. Then press **Start live** and pick the game's window.
 3. Start a stage. The app's window shows every operator's damage per second,
    total damage and whether their skill is on. A small panel with the same
    numbers floats over the game, at its left or right edge. Clicks go
@@ -161,6 +164,18 @@ one line or open it again. When the boss changes form, tap **Switch** at the
 bottom of the panel. Touches anywhere else on it go through to the game. It
 stays above the deploy bar and below the buttons in the top corners, and
 remembers where you left it.
+
+The screen reader sees the panel too, and can't read a health bar under it.
+So the panel is small and looks after that itself:
+
+- It shows as many lines as fit without covering the bars of the operators
+  it follows, down to its top bar alone.
+- After you place an operator it steps aside for a moment, until the reader
+  has found that operator's bars.
+- When it can't help covering someone, its top line says **Hides** and the
+  name. Drag it somewhere else: the operator is followed again as soon as
+  its bars are back in sight, and a skill that started meanwhile is picked
+  up from there.
 
 To stop, go back to the app and press **Stop**, or end the screen sharing
 from the status bar. Locking the phone can end it too: newer Android versions
@@ -298,7 +313,7 @@ decides when it counts:
 | During skills | Kirin R Yato: ATK +13% while the skill is active | Only in skill numbers |
 | Outside skills | Fiammetta: ASPD +27 while no skill is active | Only in the normal attack figure, which isn't counted live |
 | Situational | Absinthe: +24% damage to enemies below 40% HP | Only when switched on |
-| Teammates only | Raidian: buffs summons | Never (team buffs come later) |
+| Teammates only | Eyjafjalla: Casters' ATK +14% | Not in the operator's own numbers; for teammates if it's on the team list below |
 
 Situational talents depend on the fight: the enemy's type or HP, blocking,
 kills, time on the field. They're off until switched on: in the app with the
@@ -309,6 +324,63 @@ that can't be averaged is flagged approximate, like a skill.
 With the current EN data, 307 talents change damage: 107 always on, 12 only
 during or outside skills, 170 situational and 18 for teammates only. 189 are
 fully modeled.
+
+### Class traits
+
+A few classes change their own damage in a way the skill data doesn't say.
+These are counted, with the game's numbers:
+
+| Class | Trait | Counted |
+|---|---|---|
+| Hunter | 120% ATK while there's ammo | Always |
+| Mech-Accord Caster | The drone hits along with every attack | Always, at the drone's full 110% ATK |
+| Instructor | 120% ATK on enemies they don't block | When switched on |
+| Tactician | 150% ATK on enemies their Reinforcements block | When switched on |
+| Spreadshooter | 150% on the row straight ahead | When switched on |
+
+The ones to switch on show in the build as **Class trait**, after the
+talents. A skill whose own numbers hold the trait already doesn't get it
+twice. Other traits (a Lord's 80% at range, a Flinger's aftershock outside
+the skills that have it, splash and chain damage on more enemies) and what
+modules add to a trait aren't counted.
+
+### What teammates do for each other
+
+In live mode the tracker also counts what operators do for each other's
+damage: more ATK or attack speed for allies, and an enemy with less DEF or
+RES or one that takes more damage. `crates/dps-data/src/fixes/team.json`
+lists the talents and skills, 44 so far, each in terms of the game's own
+parameters so the numbers follow the build. Some of them:
+
+| From | For | What |
+|---|---|---|
+| Eyjafjalla, Siege, Horn, Pepe, Podenco, Schwarz | Their class | ATK % while on the field |
+| Angelina, Thorns the Lodestar | Everyone | Attack speed |
+| Skadi, Andreana, Rosa, Closure | Their faction | ATK % or attack speed, all battle |
+| Sora, Skadi the Corrupting Heart, Heidi, Civilight Eterna | Everyone | Inspiration: a part of their ATK, during the skill |
+| Ifrit, Logos, Pramanix | The enemy | Less RES or DEF |
+| Suzuran, Gnosis, Saria, Saileach, Skyfire | The enemy | Takes more damage |
+
+A talent counts while its operator is on the field, a skill while it's on.
+ATK % and attack speed add up. Inspiration and "takes more damage" don't
+stack: the strongest counts, an operator's own included, and Bards give
+Inspiration without getting any. The enemy's DEF and RES lose flat amounts
+first and percentages after. An operator's own talents and skills are in its
+own numbers already and aren't given to it a second time.
+
+A talent that depends on the fight (Skyfire's and Sesa's on blocked or
+hit enemies, Suzuran's on Slowed ones) counts for teammates while its
+switch is on in the operator's build, as it does for the operator. Suzuran's
+third skill slows everything, so then it counts either way.
+
+Nothing on screen says who stands in whose range, so every effect is taken
+to reach everyone it could. Effects left out: ones aimed at one ally the
+game picks (Warfarin, Aak), ones that follow a single hit for a few seconds
+(Haze, Meteorite, Eyjafjalla's second skill), and ones that depend on the
+enemy's HP. A condition on the ally that can't be seen is taken as met:
+Pallas's and Titi's "HP above", Gnosis's Cold, Matsukiri's 30 seconds on
+the field. The build editor lists what a build gives under **For the team**, and
+the live screen names what is counted at the moment.
 
 ## How the screen is read
 
@@ -469,9 +541,13 @@ cargo run --release -p dps-vision --example operators -- <video> <fps> <start> <
   are the exceptions: an empty window over each takes the touches there.
 - The system scales the pictures so their shorter side is 864 pixels, on any
   phone. They go to Rust through JNI, 30 a second at most.
-- The capture sees the panel too. It keeps clear of the places the reader
-  looks at and uses none of the colours it looks for. A recording with such a
-  panel drawn in reads the same as without.
+- The capture sees the panel too. The app tells the reader where the panel
+  is, so nothing under it is read as the game, and the panel uses none of
+  the colours the reader looks for. It sizes itself to stay off the bars of
+  the operators being followed, and steps aside while a newly placed one is
+  found. On a recording, an operator placed under the panel is found within
+  a second of the panel stepping aside, and its skill is caught at the same
+  moment as with no panel.
 - Builds run on GitHub Actions (see [Phone app](#phone-app)). Building
   locally instead needs Java 17, the Android SDK command-line tools and the
   NDK, plus `rustup target add aarch64-linux-android`. Android Studio itself
@@ -494,14 +570,19 @@ in-game overlay isn't possible there.
 
 ## Known limits
 
-- Trait effects (e.g. a caster's splash damage) and module trait/talent
-  upgrades aren't applied yet; only module stats are.
+- Only some class traits are counted (see [Class traits](#class-traits)),
+  and module trait and talent upgrades aren't applied yet; only module
+  stats are.
+- The numbers assume the build you set. An operator left at **Build not
+  set** is counted as fully raised, which is far too high for most.
 - When a talent counts is read from its English text, so an unusual wording
   can put a talent in the wrong group.
-- Team buffs from other operators aren't applied yet.
-- Live mode on Android has only had a first try on a phone. If a health bar is
-  under the panel, that operator's skill can't be read: drag the panel
-  somewhere else, or fold it.
+- Team buffs are counted from a list of 44 talents and skills, as if
+  everyone is in range. The rest aren't counted.
+- Live mode on Android has only had a first try on a phone, before the panel
+  learned to keep off the health bars. A health bar that does end up under
+  the panel can't be read: the panel then says whom it hides, and the
+  operator is followed again once it's dragged away.
 - On PC, live mode reads the inside of one window. The game has to fill it (black
   bars around the game are fine, an emulator's own toolbars are not), all
   of it has to be on screen, and it can't be minimised. A game drawn less

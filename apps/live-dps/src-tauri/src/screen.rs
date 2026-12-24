@@ -11,13 +11,13 @@ use std::sync::{Mutex, MutexGuard};
 
 use dps_capture::fed::{self, Fed, Feed};
 use dps_capture::Update;
-use jni::objects::{JByteBuffer, JClass};
-use jni::sys::{jint, jlong, jstring};
+use jni::objects::{JByteBuffer, JClass, JIntArray};
+use jni::sys::{jint, jlong, jsize, jstring};
 use jni::JNIEnv;
 use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_live_screen::LiveScreen;
 
-use crate::panel::{panel, Look, Panel};
+use crate::panel::{panel, Look, Panel, Shape};
 
 struct Session {
     id: i64,
@@ -32,6 +32,12 @@ static SESSIONS: AtomicI64 = AtomicI64::new(0);
 static LOOK: Mutex<Option<Look>> = Mutex::new(None);
 /// How many lines fit on the panel, as Kotlin last said.
 static ROOM: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Where the panel is on the screen, as Kotlin last said, once it's known.
+static SHAPE: Mutex<Option<Shape>> = Mutex::new(None);
+
+fn shape() -> MutexGuard<'static, Option<Shape>> {
+    SHAPE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn session() -> MutexGuard<'static, Option<Session>> {
     SESSION.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -75,7 +81,8 @@ pub fn close(id: i64) {
 
 /// Brings the panel up to date.
 pub fn show(app: &AppHandle, id: i64, update: &Update) {
-    let now = panel(update, look(), &crate::live::form_name(app), ROOM.load(Ordering::Relaxed));
+    let shape = *shape();
+    let now = panel(update, look(), &crate::live::form_name(app), ROOM.load(Ordering::Relaxed), shape.as_ref());
     if let (Ok(json), Some(session)) = (serde_json::to_string(&now), current(&mut session(), id)) {
         session.panel = json;
     }
@@ -102,16 +109,28 @@ pub extern "system" fn Java_io_github_azurecj_livedps_screen_ScreenBridge_frame<
 }
 
 /// `ScreenBridge.panel`: what the panel shows, or null when it's over.
-/// `room` is how many lines fit on it.
+/// `room` is how many lines fit on it, and `place` where it is and how it's
+/// built ([`Shape`]): the reader is told what it hides of the screen.
 #[no_mangle]
 pub extern "system" fn Java_io_github_azurecj_livedps_screen_ScreenBridge_panel<'a>(
     env: JNIEnv<'a>,
     _: JClass<'a>,
     id: jlong,
     room: jint,
+    place: JIntArray<'a>,
 ) -> jstring {
     ROOM.store(usize::try_from(room).unwrap_or(1), Ordering::Relaxed);
-    let json = current(&mut session(), id).map(|session| session.panel.clone());
+    let mut numbers = [0; Shape::NUMBERS];
+    let whole = env.get_array_length(&place).ok() == jsize::try_from(Shape::NUMBERS).ok();
+    let read = whole && env.get_int_array_region(&place, 0, &mut numbers).is_ok();
+    let now = if read { Shape::from_numbers(&numbers) } else { None };
+    *shape() = now;
+    let mut slot = session();
+    let session = current(&mut slot, id);
+    if let Some(session) = &session {
+        session.feed.cover(now.and_then(|shape| shape.cover()));
+    }
+    let json = session.map(|session| session.panel.clone());
     json.and_then(|json| env.new_string(json).ok()).map_or(std::ptr::null_mut(), |text| text.into_raw())
 }
 

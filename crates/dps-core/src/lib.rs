@@ -16,7 +16,9 @@
 pub mod battle;
 pub mod damage;
 pub mod stats;
+pub mod team;
 
 pub use battle::{Battle, BattleError, BattleEvent, BattleSnapshot, ExtraHit, HitWhen, OperatorSetup, OperatorSnapshot, ProcSkill};
 pub use damage::{AttackProfile, DamageType, Enemy};
 pub use stats::{Attributes, Build, PhaseStats};
+pub use team::{Aura, AuraWhen, Reach, TeamEffect};

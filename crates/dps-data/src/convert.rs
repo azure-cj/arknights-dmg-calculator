@@ -13,6 +13,7 @@ use crate::model::{
 use crate::fixes;
 use crate::raw;
 use crate::stages::{self, EnemyDatabase, StageTable, ZoneTable};
+use crate::team;
 use crate::text::{self, Owner};
 
 pub const CHARACTER_TABLE: &str = "character_table.json";
@@ -217,6 +218,9 @@ fn convert_operator(id: &str, c: &raw::Character, tables: &Tables) -> OperatorDa
         damage_type,
         deals_damage,
         charged_atk_pct,
+        groups: team::groups_of(c),
+        class_trait: team::class_trait(c),
+        team: team::team_of(id, c, tables),
         phases: c.phases.iter().map(|p| phase_stats(p, trust_bonus)).collect(),
         potentials: c.potential_ranks.iter().map(potential_bonus).collect(),
         skills: c.skills.iter().filter_map(|s| convert_skill(s, tables)).collect(),
@@ -225,6 +229,12 @@ fn convert_operator(id: &str, c: &raw::Character, tables: &Tables) -> OperatorDa
     };
     let owner = Owner { name: &op.name, class: op.class_name(), rarity: op.rarity };
     op.talents = convert_talents(&c.talents, &owner);
+    // A drone the class brings is counted at its most from the first hit.
+    if op.class_trait.as_ref().is_some_and(|t| !t.extras.is_empty()) {
+        for level in op.skills.iter_mut().flat_map(|s| s.levels.iter_mut()).filter(|l| !l.trait_in && !l.no_attack) {
+            level.unhandled.push("the drone is counted at its full damage; its build-up on the same enemy isn't".to_owned());
+        }
+    }
     op
 }
 
@@ -600,6 +610,7 @@ fn convert_level(l: &raw::SkillLevel) -> SkillLevel {
         extras: Vec::new(),
         on_placing: false,
         no_attack: false,
+        trait_in: false,
         unhandled,
     }
 }
@@ -647,7 +658,7 @@ fn module_attributes(board: &[raw::Blackboard]) -> Attributes {
 }
 
 /// `"TIER_6"` → 6. Older data used 0-based numbers (`5` → 6).
-fn parse_rarity(s: &str) -> u8 {
+pub(crate) fn parse_rarity(s: &str) -> u8 {
     let n = match s.strip_prefix("TIER_") {
         Some(t) => t.parse().unwrap_or(1),
         None => s.parse::<u8>().map_or(1, |n| n + 1),
@@ -656,7 +667,7 @@ fn parse_rarity(s: &str) -> u8 {
 }
 
 /// `"PHASE_2"` → 2, `"2"` → 2.
-fn parse_phase(s: &str) -> u8 {
+pub(crate) fn parse_phase(s: &str) -> u8 {
     s.strip_prefix("PHASE_").unwrap_or(s).parse().unwrap_or(0)
 }
 

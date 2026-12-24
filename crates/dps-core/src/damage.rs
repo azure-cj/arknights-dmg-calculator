@@ -61,6 +61,8 @@ pub struct AttackProfile {
     /// as in "20% chance to increase ATK to 160%". Damage is averaged over it.
     pub crit_chance: f64,
     pub crit_scale: f64,
+    /// Inspiration from an ally: ATK added after the percentage buffs.
+    pub inspire: f64,
 }
 
 impl Default for AttackProfile {
@@ -82,6 +84,7 @@ impl Default for AttackProfile {
             damage_mult: 1.0,
             crit_chance: 0.0,
             crit_scale: 1.0,
+            inspire: 0.0,
         }
     }
 }
@@ -89,7 +92,7 @@ impl Default for AttackProfile {
 impl AttackProfile {
     /// ATK shown on the operator after buffs, before the skill's hit multiplier.
     pub fn final_atk(&self) -> f64 {
-        (self.base_atk + self.flat_atk) * (1.0 + self.atk_pct)
+        (self.base_atk + self.flat_atk) * (1.0 + self.atk_pct) + self.inspire
     }
 
     /// Raw value of one hit before the target's DEF or RES.

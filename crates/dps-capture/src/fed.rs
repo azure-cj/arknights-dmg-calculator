@@ -17,6 +17,8 @@ struct Slot {
     fresh: bool,
     /// No more pictures will come.
     ended: bool,
+    /// Where the app's own panel lies over the pictures.
+    cover: Option<[f64; 4]>,
 }
 
 /// The end pictures are put in at.
@@ -56,6 +58,12 @@ impl Feed {
         true
     }
 
+    /// Says where the app's own panel lies over the pictures from here on,
+    /// if it does: see [`Source::cover`].
+    pub fn cover(&self, cover: Option<[f64; 4]>) {
+        open(&self.0).cover = cover;
+    }
+
     /// Says that no more pictures will come: the watch ends.
     pub fn end(&self) {
         open(&self.0).ended = true;
@@ -78,6 +86,10 @@ impl Source for Fed {
 
     fn picture(&self) -> Option<Frame<'_>> {
         Frame::packed(self.size.0, self.size.1, &self.pixels).ok()
+    }
+
+    fn cover(&self) -> Option<[f64; 4]> {
+        open(&self.slot).cover
     }
 }
 
@@ -122,6 +134,16 @@ mod tests {
         assert!(!feed.push(2, 2, 4, &[0; 64]));
         assert!(!feed.push(0, 2, 8, &[0; 16]));
         assert_eq!(fed.grab(), Ok(Grab::Nothing));
+    }
+
+    #[test]
+    fn it_says_where_the_panel_is() {
+        let (feed, fed) = feed();
+        assert_eq!(fed.cover(), None);
+        feed.cover(Some([0.0, 0.2, 0.1, 0.5]));
+        assert_eq!(fed.cover(), Some([0.0, 0.2, 0.1, 0.5]));
+        feed.cover(None);
+        assert_eq!(fed.cover(), None);
     }
 
     #[test]
